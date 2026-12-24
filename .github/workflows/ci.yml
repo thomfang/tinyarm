@@ -1,0 +1,112 @@
+name: CI
+
+# A commit of a pull request is tested once, by that. For a branch without one:
+# workflow_dispatch.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: 0.17.0
+
+jobs:
+  # The golden instruction tables come from AArch64 hardware; the arm64 job
+  # runs them on the architecture they were taken from, the x86_64 job checks
+  # that the emulator matches it on an x86_64 host too.
+  test:
+    name: test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: aarch64, ubuntu-latest-arm
+            runner: ubuntu-latest-arm
+            arch: aarch64
+            build: true
+            test_flags: ""
+          # The library ships as ReleaseFast: the golden tables must hold there too.
+          - label: aarch64 fast, ubuntu-latest-arm
+            runner: ubuntu-latest-arm
+            arch: aarch64
+            test_flags: -Dtest-optimize=fast
+          # Zig's own x86_64 backend (Debug) cannot do the tail calls of the
+          # threaded interpreter; test an LLVM build with safety checks.
+          - label: x86_64 safe, ubuntu-latest
+            runner: ubuntu-latest
+            arch: x86_64
+            build: true
+            test_flags: -Dtest-optimize=safe
+          # Baseline x86_64 (no FMA, SSE4.1 or F16C): fused multiply-add,
+          # rounding and half-precision conversion are compiler_rt calls
+          # there, not instructions; the golden tables must hold anyway.
+          - label: x86_64 baseline, ubuntu-latest
+            runner: ubuntu-latest
+            arch: x86_64
+            test_flags: -Dtarget=x86_64-linux -Dcpu=baseline -Dtest-optimize=safe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      # The download takes a minute on a good day and a quarter of an hour on a bad one.
+      - name: Get Zig from the cache
+        id: zig
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ matrix.arch }}-linux
+      - name: Download Zig
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/zig
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C ~/zig
+      - run: echo "$HOME/zig" >> "$GITHUB_PATH"
+      - run: zig version
+      - name: Build
+        if: matrix.build
+        run: zig build
+      - name: Build the embeddable library
+        if: matrix.build
+        run: zig build lib
+      - name: Unit, golden instruction and differential tests
+        run: zig build test ${{ matrix.test_flags }}
+
+  init:
+    name: init (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: layers-converter/assets/go.mod
+      # The data disk tests format a file with init's mke2fs arguments.
+      - name: Install e2fsprogs
+        run: |
+          if ! command -v mke2fs >/dev/null && ! test -x /sbin/mke2fs && ! test -x /usr/sbin/mke2fs; then
+            sudo apt-get update && sudo apt-get install -y e2fsprogs
+          fi
+      - name: Guest init tests
+        working-directory: layers-converter/assets
+        run: |
+          go vet ./cmd/init ./cmd/create-spec
+          go test ./cmd/init ./cmd/create-spec
+          go test -v -run 'Mke2fs|DataDisk|FITRIM' ./cmd/init
+      # The direct path for real: as root, in a mount namespace with
+      # pivot_root, in an Alpine rootfs with bubblewrap, sudo and util-linux.
+      # A privileged container provides root with every capability (the
+      # runner's own root cannot set sudo's setuid bit).
+      - name: Direct path in an Alpine rootfs
+        working-directory: layers-converter/assets
+        run: |
+          set -eu
+          # Ubuntu's AppArmor keeps unprivileged users from creating user
+          # namespaces, which the test does as "user" with bwrap.
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/init.test" ./cmd/init
+          docker run --rm --privileged -v "$RUNNER_TEMP/init.test:/init.test:ro" alpine:3.24.2 sh -euc '
+            apk add -q --no-cache bubblewrap sudo util-linux-misc
+            adduser -D user
+            echo "user ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/user
+            mkdir /rootfs
+            tar -C / --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./rootfs --exclude=./init.test -cf - . | tar -C /rootfs -xf -
+            TINYARM_DIRECT_ROOTFS=/rootfs /init.test -test.run InARootfs -test.v'

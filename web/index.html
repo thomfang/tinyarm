@@ -1,0 +1,868 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TinyARM Web Demo</title>
+    <link rel="stylesheet" href="vendor/xterm/xterm.css" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101214;
+        --panel: #171b1f;
+        --panel-2: #20262b;
+        --text: #e8ece6;
+        --muted: #9ea99f;
+        --line: #384048;
+        --accent: #8ccf7e;
+        --warn: #e7b75f;
+        --bad: #ef7d7d;
+        --terminal: #070909;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background:
+          linear-gradient(135deg, rgba(140, 207, 126, 0.12), transparent 36rem),
+          linear-gradient(315deg, rgba(231, 183, 95, 0.09), transparent 34rem),
+          var(--bg);
+        color: var(--text);
+        font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      }
+
+      main {
+        width: min(1280px, calc(100vw - 32px));
+        min-height: 100vh;
+        margin: 0 auto;
+        padding: 18px 0;
+        display: grid;
+        grid-template-rows: auto auto 1fr auto;
+        gap: 12px;
+      }
+
+      header,
+      .controls,
+      .statusbar {
+        background: color-mix(in srgb, var(--panel) 92%, transparent);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+
+      header {
+        min-height: 58px;
+        padding: 12px 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: 0;
+      }
+
+      .build {
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .header-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .controls {
+        padding: 12px;
+        display: grid;
+        grid-template-columns: minmax(180px, 1fr) minmax(240px, 2fr) auto auto auto;
+        gap: 10px;
+        align-items: end;
+      }
+
+      select {
+        height: 34px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-2);
+        color: var(--text);
+        padding: 0 8px;
+        font: inherit;
+      }
+
+      .toggle-check {
+        display: flex !important;
+        align-items: center;
+        gap: 6px;
+        height: 34px;
+        padding: 0 8px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-2);
+        color: var(--text) !important;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .controls label {
+        display: grid;
+        gap: 5px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      input[type="text"] {
+        width: 100%;
+        height: 34px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-2);
+        color: var(--text);
+        padding: 0 10px;
+        font: inherit;
+      }
+
+      .buttons {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+
+      button {
+        height: 34px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: #252c31;
+        color: var(--text);
+        padding: 0 12px;
+        font: inherit;
+        cursor: pointer;
+      }
+
+      button.primary {
+        border-color: color-mix(in srgb, var(--accent) 65%, var(--line));
+        background: #263425;
+      }
+
+      button.danger {
+        border-color: color-mix(in srgb, var(--bad) 65%, var(--line));
+        background: #342626;
+      }
+
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.48;
+      }
+
+      #terminal {
+        min-height: 420px;
+        height: calc(100vh - 236px);
+        outline: none;
+        border: 1px solid #2c3533;
+        border-radius: 8px;
+        background: var(--terminal);
+        padding: 10px;
+        overflow: hidden;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+      }
+
+      #terminal .xterm {
+        height: 100%;
+      }
+
+      #terminal .xterm-viewport {
+        scrollbar-color: #6f7672 #151a18;
+      }
+
+      #terminal .xterm-screen canvas {
+        border-radius: 4px;
+      }
+
+      .statusbar {
+        min-height: 70px;
+        display: grid;
+        grid-template-columns: 1fr minmax(280px, 36%);
+        overflow: hidden;
+      }
+
+      #status,
+      #log {
+        padding: 10px 12px;
+        overflow: auto;
+      }
+
+      #status {
+        color: var(--muted);
+        border-right: 1px solid var(--line);
+      }
+
+      #log {
+        color: #c7d0c6;
+        white-space: pre-wrap;
+      }
+
+      .ok {
+        color: var(--accent);
+      }
+
+      .warn {
+        color: var(--warn);
+      }
+
+      .bad {
+        color: var(--bad);
+      }
+
+      @media (max-width: 760px) {
+        main {
+          width: min(100vw - 20px, 1280px);
+          padding: 10px 0;
+        }
+
+        header,
+        .controls,
+        .statusbar {
+          border-radius: 6px;
+        }
+
+        header,
+        .statusbar {
+          grid-template-columns: 1fr;
+        }
+
+        header {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+
+        .header-actions {
+          justify-content: flex-start;
+        }
+
+        .controls {
+          grid-template-columns: 1fr;
+        }
+
+        .buttons {
+          justify-content: flex-start;
+        }
+
+        #terminal {
+          height: 52vh;
+          min-height: 320px;
+        }
+
+        #status {
+          border-right: 0;
+          border-bottom: 1px solid var(--line);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>TinyARM Web Demo</h1>
+          <div class="build" id="isolation">checking localhost runtime</div>
+        </div>
+        <div class="header-actions">
+          <div class="buttons">
+            <button id="hostedPack">Hosted pack</button>
+            <button id="pickPack">Pick pack</button>
+          </div>
+        </div>
+      </header>
+
+      <section class="controls">
+        <label>
+          Config
+          <input id="configPath" type="text" value="/pack/config" spellcheck="false" />
+        </label>
+        <label>
+          Args
+          <input
+            id="args"
+            type="text"
+            spellcheck="false"
+            value='-console-channel 1 -mount workspace'
+          />
+        </label>
+        <label>
+          SMP
+          <select id="smpCores">
+            <option value="1">1 core</option>
+            <option value="2">2 cores</option>
+            <option value="4" selected>4 cores</option>
+            <option value="6">6 cores</option>
+            <option value="8">8 cores</option>
+          </select>
+        </label>
+        <label class="toggle-check">
+          <input id="jitEnabled" type="checkbox" checked />
+          JIT
+        </label>
+        <div class="buttons">
+          <button id="boot" class="primary" disabled>Boot</button>
+          <button id="stop" class="danger" disabled>Stop</button>
+        </div>
+      </section>
+
+      <div id="terminal" tabindex="0" aria-label="TinyARM terminal"></div>
+
+      <section class="statusbar">
+        <div id="status">No pack mounted.</div>
+        <div id="log"></div>
+      </section>
+    </main>
+
+    <input id="directoryInput" type="file" webkitdirectory multiple hidden />
+
+    <script src="vendor/xterm/xterm.js"></script>
+    <script src="vendor/xterm/addon-fit.js"></script>
+    <script>
+      const encoder = new TextEncoder();
+      const stdoutDecoder = new TextDecoder();
+      const stderrDecoder = new TextDecoder();
+      const bootChannel = 0;
+      const terminalChannel = 1;
+      const muxInputChunkBytes = 16 * 1024;
+      const dockerReadyMarker = encoder.encode('[DOCKER]');
+      const loginReadyMarker = encoder.encode('login:');
+
+      const engine = {
+        label: 'AArch64 / TinyARM',
+        programName: 'tinyarm',
+        wasmUrl: 'tinyarm.wasm',
+        packBaseUrl: 'pack',
+      };
+
+      const els = {
+        args: document.getElementById('args'),
+        boot: document.getElementById('boot'),
+        configPath: document.getElementById('configPath'),
+        directoryInput: document.getElementById('directoryInput'),
+        hostedPack: document.getElementById('hostedPack'),
+        isolation: document.getElementById('isolation'),
+        jitEnabled: document.getElementById('jitEnabled'),
+        log: document.getElementById('log'),
+        pickPack: document.getElementById('pickPack'),
+        smpCores: document.getElementById('smpCores'),
+        status: document.getElementById('status'),
+        stop: document.getElementById('stop'),
+        terminal: document.getElementById('terminal'),
+      };
+
+      const state = {
+        packSource: null,
+        worker: null,
+        stdinBuffer: null,
+        stdinCtrl: null,
+        stdinData: null,
+        muxBuffer: '',
+        bootDone: false,
+        term: null,
+        fitAddon: null,
+        resizeObserver: null,
+      };
+
+      initTerminal();
+      updateIsolationStatus();
+
+      els.hostedPack.addEventListener('click', useHostedPack);
+      els.pickPack.addEventListener('click', pickPack);
+      els.directoryInput.addEventListener('change', useInputFiles);
+      els.boot.addEventListener('click', boot);
+      els.stop.addEventListener('click', stop);
+
+      async function useHostedPack() {
+        state.packSource = null;
+        els.boot.disabled = true;
+        try {
+          setStatus(`Reading hosted ${engine.label} pack manifest...`);
+          const response = await fetch(`${engine.packBaseUrl}/manifest.json`, {cache: 'no-store'});
+          if (!response.ok) throw new Error(`manifest returned ${response.status}`);
+          const manifest = await response.json();
+          if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+            throw new Error('manifest has no files');
+          }
+          state.packSource = {
+            type: 'hosted',
+            baseUrl: engine.packBaseUrl,
+            files: manifest.files,
+          };
+          els.boot.disabled = false;
+          setStatus(`Hosted ${engine.label} pack ready: ${manifest.files.length} files.`);
+        } catch (error) {
+          setStatus(`Hosted pack unavailable: ${error.message}`, 'bad');
+        }
+      }
+
+      async function pickPack() {
+        if ('showDirectoryPicker' in window) {
+          try {
+            const handle = await window.showDirectoryPicker({mode: 'read'});
+            state.packSource = {type: 'handle', handle};
+            els.boot.disabled = false;
+            setStatus(`${engine.label} pack selected: ${handle.name}.`);
+            return;
+          } catch (error) {
+            if (error && error.name === 'AbortError') return;
+            appendLog(`${error.message}\n`, 'bad');
+          }
+        }
+        els.directoryInput.click();
+      }
+
+      function useInputFiles() {
+        const files = Array.from(els.directoryInput.files || []);
+        if (files.length === 0) return;
+        state.packSource = {type: 'files', files};
+        els.boot.disabled = false;
+        setStatus(`${engine.label} pack selected: ${files.length} files.`);
+      }
+
+      async function boot() {
+        if (!state.packSource || state.worker) return;
+        clearOutput();
+        setStatus(`Preparing pack for ${engine.label}...`);
+        els.boot.disabled = true;
+        els.stop.disabled = false;
+
+        try {
+          const packFiles = await readPackFiles(state.packSource);
+          const args = buildArgs();
+          const stdinBuffer = makeStdinBuffer();
+          const transfer = packFiles.map(file => file.buffer);
+          state.worker = new Worker('tinyarm-worker.js');
+          state.worker.onmessage = handleWorkerMessage;
+          state.worker.onerror = error => {
+            appendLog(`${error.message}\n`, 'bad');
+            stop();
+          };
+          state.worker.postMessage(
+            {
+              type: 'boot',
+              wasmUrl: engine.wasmUrl,
+              programName: engine.programName,
+              args,
+              env: [],
+              packFiles,
+              stdinBuffer,
+              jitEnabled: els.jitEnabled.checked,
+            },
+            transfer,
+          );
+          focusTerminal();
+        } catch (error) {
+          setStatus(error.message, 'bad');
+          stop();
+        }
+      }
+
+      function stop() {
+        if (state.worker) {
+          state.worker.terminate();
+          state.worker = null;
+        }
+        state.stdinBuffer = null;
+        state.stdinCtrl = null;
+        state.stdinData = null;
+        state.muxBuffer = '';
+        state.bootDone = false;
+        els.stop.disabled = true;
+        els.boot.disabled = !state.packSource;
+      }
+
+      async function readPackFiles(source) {
+        if (source.type === 'hosted') {
+          const out = [];
+          for (let i = 0; i < source.files.length; i += 1) {
+            const path = source.files[i];
+            setStatus(`Fetching pack file ${i + 1}/${source.files.length}: ${path}`);
+            const response = await fetch(`${source.baseUrl}/${path}`, {cache: 'no-store'});
+            if (!response.ok) throw new Error(`failed to fetch ${path}: ${response.status}`);
+            out.push({path, buffer: await response.arrayBuffer()});
+          }
+          return out;
+        }
+
+        if (source.type === 'handle') {
+          const files = [];
+          await collectHandleFiles(source.handle, '', files);
+          return readFileEntries(files);
+        }
+
+        return readFileEntries(
+          source.files.map(file => ({
+            path: stripTopDirectory(file.webkitRelativePath || file.name),
+            file,
+          })),
+        );
+      }
+
+      async function collectHandleFiles(handle, prefix, out) {
+        for await (const [name, child] of handle.entries()) {
+          const path = prefix ? `${prefix}/${name}` : name;
+          if (child.kind === 'directory') {
+            await collectHandleFiles(child, path, out);
+          } else {
+            out.push({path, file: await child.getFile()});
+          }
+        }
+      }
+
+      async function readFileEntries(entries) {
+        const out = [];
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          setStatus(`Reading pack file ${i + 1}/${entries.length}: ${entry.path}`);
+          out.push({path: entry.path, buffer: await entry.file.arrayBuffer()});
+        }
+        return out;
+      }
+
+      function stripTopDirectory(path) {
+        const clean = path.replaceAll('\\', '/').replace(/^\/+/, '');
+        const parts = clean.split('/').filter(Boolean);
+        if (parts.length > 1) parts.shift();
+        return parts.join('/');
+      }
+
+      function buildArgs() {
+        const args = splitArgs(els.args.value.trim());
+        const configPath = els.configPath.value.trim();
+        if (configPath && !args.includes('-config') && !args.includes('--config')) {
+          args.unshift(configPath);
+          args.unshift('-config');
+        }
+        if (!args.includes('-smp') && !args.includes('--smp') && els.smpCores) {
+          const smp = Math.min(Number(els.smpCores.value) || 1, navigator.hardwareConcurrency || 4);
+          if (smp > 1) {
+            args.push('-smp', String(smp));
+          }
+        }
+        if (els.jitEnabled && !els.jitEnabled.checked && !args.includes('-no-jit') && !args.includes('--no-jit')) {
+          args.push('-no-jit');
+        }
+        const cols = String(state.term?.cols || 80);
+        const rows = String(state.term?.rows || 24);
+        return args.map(arg => arg.replaceAll('{cols}', cols).replaceAll('{rows}', rows));
+      }
+
+      function splitArgs(input) {
+        const out = [];
+        let current = '';
+        let quote = '';
+        let escaping = false;
+        for (const ch of input) {
+          if (escaping) {
+            current += ch;
+            escaping = false;
+            continue;
+          }
+          if (ch === '\\') {
+            escaping = true;
+            continue;
+          }
+          if (quote) {
+            if (ch === quote) quote = '';
+            else current += ch;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+          }
+          if (/\s/.test(ch)) {
+            if (current) {
+              out.push(current);
+              current = '';
+            }
+            continue;
+          }
+          current += ch;
+        }
+        if (escaping) current += '\\';
+        if (quote) throw new Error('unterminated quote in args');
+        if (current) out.push(current);
+        return out;
+      }
+
+      function makeStdinBuffer() {
+        if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
+          appendLog('Live stdin disabled. Serve with COOP/COEP headers for keyboard input.\n', 'warn');
+          return null;
+        }
+        const capacity = 64 * 1024;
+        const buffer = new SharedArrayBuffer(8 + capacity);
+        state.stdinBuffer = buffer;
+        state.stdinCtrl = new Int32Array(buffer, 0, 2);
+        state.stdinData = new Uint8Array(buffer, 8);
+        return buffer;
+      }
+
+      function writeInput(text) {
+        const bytes = encoder.encode(text);
+        writeInputBytes(bytes);
+      }
+
+      function writeBinaryInput(text) {
+        const bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i += 1) {
+          bytes[i] = text.charCodeAt(i) & 0xff;
+        }
+        writeInputBytes(bytes);
+      }
+
+      function writeInputBytes(bytes) {
+        if (!state.worker || bytes.length === 0) return;
+        for (let offset = 0; offset < bytes.length; offset += muxInputChunkBytes) {
+          const frame = encodeMuxInputFrame(
+            terminalChannel,
+            bytes.slice(offset, offset + muxInputChunkBytes),
+          );
+          if (state.stdinData && state.stdinCtrl) {
+            if (!writeRing(frame)) break;
+          } else {
+            const copy = new Uint8Array(frame);
+            state.worker.postMessage({type: 'stdin-bytes', buffer: copy.buffer}, [copy.buffer]);
+          }
+        }
+      }
+
+      function writeRing(bytes) {
+        const capacity = state.stdinData.length;
+        let read = Atomics.load(state.stdinCtrl, 0);
+        let write = Atomics.load(state.stdinCtrl, 1);
+        let used = write >= read ? write - read : capacity - read + write;
+        let free = capacity - used - 1;
+        if (bytes.length > free) return false;
+        for (const byte of bytes) {
+          state.stdinData[write] = byte;
+          write = (write + 1) % capacity;
+          free -= 1;
+        }
+        Atomics.store(state.stdinCtrl, 1, write);
+        Atomics.notify(state.stdinCtrl, 1);
+        return true;
+      }
+
+      function handleWorkerMessage(event) {
+        const message = event.data || {};
+        if (message.type === 'stdout') {
+          handleStdout(new Uint8Array(message.buffer));
+        } else if (message.type === 'stderr') {
+          appendLog(stderrDecoder.decode(new Uint8Array(message.buffer), {stream: true}), 'bad');
+        } else if (message.type === 'status') {
+          setStatus(message.detail || message.status, message.status === 'error' ? 'bad' : 'ok');
+          if (message.status === 'exit' || message.status === 'error') stop();
+        }
+      }
+
+      function handleStdout(bytes) {
+        state.muxBuffer += stdoutDecoder.decode(bytes, {stream: true});
+        let newline = state.muxBuffer.indexOf('\n');
+        while (newline !== -1) {
+          const line = state.muxBuffer.slice(0, newline).replace(/\r$/, '');
+          state.muxBuffer = state.muxBuffer.slice(newline + 1);
+          handleMuxLine(line);
+          newline = state.muxBuffer.indexOf('\n');
+        }
+        if (state.muxBuffer.length > 1024 * 1024) {
+          appendLog(state.muxBuffer);
+          state.muxBuffer = '';
+        }
+      }
+
+      function handleMuxLine(line) {
+        if (line.startsWith('\x1eMTMUX1|D|')) {
+          const parts = line.split('|');
+          const channel = Number.parseInt(parts[2] || '', 10);
+          const bytes = hexToBytes(parts[3] || '');
+          if (channel === terminalChannel) {
+            writeTerminal(bytes);
+          } else if (channel === bootChannel && !state.bootDone) {
+            writeBootChannel(bytes);
+          }
+          return;
+        }
+        appendLog(`${line}\n`);
+      }
+
+      function writeBootChannel(bytes) {
+        const dockerIndex = indexOfBytes(bytes, dockerReadyMarker);
+        if (dockerIndex !== -1) {
+          writeTerminal(bytes.slice(0, dockerIndex + dockerReadyMarker.length));
+          state.bootDone = true;
+          return;
+        }
+        const loginIndex = indexOfBytes(bytes, loginReadyMarker);
+        if (loginIndex !== -1) {
+          writeTerminal(bytes.slice(0, loginIndex));
+          state.bootDone = true;
+          return;
+        }
+        writeTerminal(bytes);
+      }
+
+      function encodeMuxInputFrame(channel, bytes) {
+        const prefix = encoder.encode(`\x1eMTMUX1|I|${channel}|`);
+        const frame = new Uint8Array(prefix.length + bytes.length * 2 + 1);
+        frame.set(prefix);
+        let out = prefix.length;
+        for (const byte of bytes) {
+          frame[out] = hexDigit(byte >> 4);
+          frame[out + 1] = hexDigit(byte & 0x0f);
+          out += 2;
+        }
+        frame[out] = 0x0a;
+        return frame;
+      }
+
+      function hexToBytes(hex) {
+        const size = Math.floor(hex.length / 2);
+        const bytes = new Uint8Array(size);
+        for (let i = 0; i < size; i += 1) {
+          bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+      }
+
+      function hexDigit(nibble) {
+        return nibble < 10 ? 0x30 + nibble : 0x61 + nibble - 10;
+      }
+
+      function indexOfBytes(haystack, needle) {
+        if (needle.length === 0 || needle.length > haystack.length) return -1;
+        const limit = haystack.length - needle.length;
+        for (let i = 0; i <= limit; i += 1) {
+          let matched = true;
+          for (let j = 0; j < needle.length; j += 1) {
+            if (haystack[i + j] !== needle[j]) {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) return i;
+        }
+        return -1;
+      }
+
+      function clearOutput() {
+        if (state.term) {
+          state.term.reset();
+          state.term.clear();
+        }
+        state.bootDone = false;
+        els.log.textContent = '';
+      }
+
+      function writeTerminal(bytes) {
+        if (!state.term || bytes.length === 0) return;
+        state.term.write(bytes);
+      }
+
+      function appendLog(text, tone) {
+        appendBounded(els.log, text, 160 * 1024);
+        if (tone) els.log.className = tone;
+      }
+
+      function appendBounded(element, text, limit) {
+        element.textContent += text;
+        if (element.textContent.length > limit) {
+          element.textContent = element.textContent.slice(-limit);
+        }
+        element.scrollTop = element.scrollHeight;
+      }
+
+      function setStatus(text, tone) {
+        els.status.textContent = text;
+        els.status.className = tone || '';
+      }
+
+      function updateIsolationStatus() {
+        if (crossOriginIsolated) {
+          els.isolation.textContent = 'localhost isolated: live stdin enabled';
+          els.isolation.className = 'build ok';
+        } else {
+          els.isolation.textContent = 'localhost not isolated: live stdin disabled';
+          els.isolation.className = 'build warn';
+        }
+      }
+
+      function initTerminal() {
+        state.term = new Terminal({
+          cols: 80,
+          rows: 24,
+          cursorBlink: true,
+          convertEol: false,
+          disableStdin: false,
+          drawBoldTextInBrightColors: true,
+          fontFamily:
+            'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+          fontSize: 14,
+          fontWeight: 500,
+          fontWeightBold: 700,
+          scrollback: 10000,
+          theme: {
+            background: '#070909',
+            foreground: '#d8f8d3',
+            cursor: '#f1f6ed',
+            cursorAccent: '#070909',
+            selectionBackground: '#496257',
+            black: '#121614',
+            red: '#e67f7f',
+            green: '#8ccf7e',
+            yellow: '#e7b75f',
+            blue: '#7aa6d8',
+            magenta: '#d596c8',
+            cyan: '#76c7bd',
+            white: '#d8ded6',
+            brightBlack: '#69716e',
+            brightRed: '#ff9a9a',
+            brightGreen: '#a9ec9a',
+            brightYellow: '#ffd783',
+            brightBlue: '#9bc4ff',
+            brightMagenta: '#efb2e2',
+            brightCyan: '#9be8df',
+            brightWhite: '#f4f7f1',
+          },
+        });
+        state.fitAddon = new FitAddon.FitAddon();
+        state.term.loadAddon(state.fitAddon);
+        state.term.open(els.terminal);
+        state.term.onData(data => writeInput(data));
+        state.term.onBinary(data => writeBinaryInput(data));
+        state.resizeObserver = new ResizeObserver(fitTerminal);
+        state.resizeObserver.observe(els.terminal);
+        window.addEventListener('resize', fitTerminal);
+        fitTerminal();
+      }
+
+      function fitTerminal() {
+        if (!state.fitAddon) return;
+        requestAnimationFrame(() => {
+          try {
+            state.fitAddon.fit();
+          } catch (_) {}
+        });
+      }
+
+      function focusTerminal() {
+        if (state.term) state.term.focus();
+      }
+    </script>
+  </body>
+</html>

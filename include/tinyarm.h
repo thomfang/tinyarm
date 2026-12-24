@@ -1,0 +1,215 @@
+/* tinyarm: embeddable AArch64 system emulator. */
+#ifndef TINYARM_H
+#define TINYARM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Runs one VM with the same arguments and environment variables as the
+ * `tinyarm` command-line tool (see `tinyarm -help`), for example:
+ *
+ *   const char *argv[] = { "tinyarm", "-config", "/path/to/pack/config",
+ *                          "-no-stdin", "-entrypoint", "/bin/sh", "--",
+ *                          "-c", "uname -a", NULL };
+ *   int status = tinyarm_main(8, argv, NULL);
+ *
+ * argv[0] is the program name. envp is a NULL-terminated array of
+ * "NAME=value" strings (e.g. "TINYARM_DUMP_EXIT=1"), or NULL.
+ *
+ * Blocks until the guest powers down and returns the CLI exit status:
+ * 0 on a clean power-down, 78 if the VM stopped early (also after
+ * tinyarm_request_stop), 1 on a host error. Guest console output is written
+ * to the process's stdout as MTMUX frames unless a console output sink is set
+ * (tinyarm_set_console_output). Run it on a background thread, and at most
+ * one VM per process.
+ */
+int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
+
+/*
+ * Snapshots skip the boot: a snapshot holds the whole machine (CPU, devices,
+ * guest RAM) stopped where init asks the host for its command, so resuming
+ * it runs only the command.
+ *
+ *   tinyarm_snapshot_save("/path/to/pack/config", "/path/to/vm.snap",
+ *                         "node -e 0; bun -e 0", NULL);
+ *
+ *   const char *argv[] = { "tinyarm", "-config", "/path/to/pack/config",
+ *                          "-snapshot", "/path/to/vm.snap", "-no-stdin",
+ *                          "-entrypoint", "/bin/sh", "--", "-c", "uname -a",
+ *                          NULL };
+ *   int status = tinyarm_main(11, argv, NULL);
+ *
+ * Equivalent to `tinyarm -config <config> -snapshot-save <file>
+ * [-snapshot-warmup <command>]`. The optional warm-up command runs in the
+ * guest before the save (init then asks for the next command), so the files
+ * it touches are already in the guest page cache when a snapshot resumes; it
+ * needs a pack whose init supports warm-up rounds. Pass NULL to skip it.
+ * Returns 0 once the snapshot is written, like tinyarm_main otherwise.
+ *
+ * Guest RAM is stored sparsely (only pages the guest used) and mapped
+ * copy-on-write on resume, so one snapshot can be resumed any number of
+ * times, also by concurrent processes. A snapshot only loads into the same
+ * tinyarm build and the same pack (config text and file sizes and mtimes);
+ * otherwise resuming fails with an error. Paths the guest has open over 9p
+ * are reopened relative to the working directory, so take and resume a
+ * snapshot from the same directory layout, with or without ./workspace
+ * alike.
+ *
+ * Networking: the NIC is part of the machine, so a snapshot saved with
+ * `-net <mode>` resumes only with `-net` (and one saved without, only
+ * without). Saving needs no running proxy; on resume the backend connects
+ * afresh and init brings eth0 up and runs DHCP after the handshake. To save
+ * with networking call tinyarm_main with "-snapshot-save <file> -net <mode>".
+ *
+ * Writable data drives (see the `readonly` drive option; drives after drive0
+ * are writable by default) are not part of the pack identity: their contents
+ * and size may change between saving and resuming. Init mounts them only
+ * for the command itself, after the handshake where (cold or warm) snapshots
+ * are saved, so a resumed guest reads them afresh.
+ */
+int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *warmup,
+                          const char *const *envp);
+
+/*
+ * Channels. The guest's byte streams are numbered channels:
+ *
+ *   0 .. consoles-1     the single-port virtio consoles, hvc0.. in the guest
+ *                       (`consoles` in the config, default 8, at most 16; stock
+ *                       Linux has 8 hvc lines)
+ *   TINYARM_PORT_CHANNEL(n)
+ *                       port n (0 .. ports-1) of the multiport console
+ *                       (`ports` in the config, at most 64), /dev/vportXpN in
+ *                       the guest, while the host has it open
+ *                       (tinyarm_port_open)
+ *
+ * On stdout (no output sink) every channel's bytes are MTMUX frames,
+ * "\x1eMTMUX1|D|<channel>|<hex>\n"; on stdin "\x1eMTMUX1|I|<channel>|<hex>\n"
+ * queues input, "\x1eMTMUX1|O|<channel>|<name>\n" opens a port and
+ * "\x1eMTMUX1|C|<channel>|\n" closes it.
+ */
+#define TINYARM_PORT_CHANNEL_BASE 64
+#define TINYARM_PORT_CHANNEL(port) (TINYARM_PORT_CHANNEL_BASE + (port))
+
+/*
+ * Ports: byte streams added to and removed from the running guest, as many
+ * as the config's `ports` (a terminal each, say: the guest runs a shell on a
+ * pty and copies its bytes to and from /dev/vportXpN). The guest finds a port
+ * by its name, /sys/class/virtio-ports/vportXpN/name.
+ *
+ * tinyarm_port_open adds port `port` named `name` (at most 64 bytes); the
+ * running VM tells the guest once its driver is ready, so a port can be
+ * opened before boot finishes. Opening a port the guest already has (a
+ * snapshot resumed with it) is a no-op. Input queued for the port waits until
+ * a guest program opens it; once that program closes it, input is dropped.
+ * tinyarm_port_close removes it from the guest. Both are thread-safe and
+ * return 0, or -1 for a port out of range (-2: name too long). The port
+ * state is part of a snapshot.
+ */
+int tinyarm_port_open(int port, const char *name);
+int tinyarm_port_close(int port);
+
+/*
+ * Console output sink. When set, guest bytes are delivered here (raw bytes,
+ * no MTMUX hex framing) instead of being written to stdout. `channel` is a
+ * console (0 = hvc0 ..) or a port (TINYARM_PORT_CHANNEL(n)). Called on the
+ * VM thread; copy the bytes and return quickly. Set it before each
+ * tinyarm_main call: it is cleared when tinyarm_main returns (NULL also
+ * restores stdout).
+ */
+typedef void (*tinyarm_console_output_fn)(void *ctx, int channel,
+                                          const uint8_t *data, size_t len);
+void tinyarm_set_console_output(tinyarm_console_output_fn fn, void *ctx);
+
+/*
+ * Thread-safe: queue bytes for guest `channel` (a console or a port). Returns
+ * the number of bytes accepted (less than len when the channel's queue, 256
+ * KiB for a console and 64 KiB for a port, is full; retry the rest later).
+ * Bytes reach the guest once init has started and the guest reads the
+ * channel. Once an input or output sink is in use, process stdin is never
+ * read. Queues are cleared when tinyarm_main returns.
+ */
+size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
+
+/*
+ * The running machine's RAM and framebuffers, for hosts that draw the guest's
+ * screen or share memory with it. TinyARM draws nothing: `displays` repeats
+ * what the config says about framebuffers the guest keeps in RAM, and the
+ * host reads the pixels in place, at ram_host + (addr - ram_addr).
+ *
+ * The pointer is valid for the life of the process. Everything but `state`
+ * is set before `state` becomes TINYARM_MACHINE_RUNNING (load it with acquire
+ * order), which is before the guest's first instruction; before tinyarm_main
+ * returns it becomes TINYARM_MACHINE_NONE and the RAM's contents are freed.
+ * The guest can end the VM at any moment, also while you draw: the addresses
+ * stay readable, as zeros, until the next tinyarm_main call, so check `state`
+ * again after drawing and finish before you start another VM. The guest writes
+ * while you read, so a frame can be torn unless guest and host agree on a
+ * protocol (frame_addr is a word for one).
+ */
+#define TINYARM_MACHINE_NONE 0
+#define TINYARM_MACHINE_RUNNING 1
+
+typedef struct {
+  uint64_t addr;       /* guest-physical address of the first pixel */
+  uint64_t frame_addr; /* of a word that changes with each frame, or 0 */
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride; /* bytes per row */
+  uint32_t format; /* DRM fourcc, e.g. XR24: 0xXXRRGGBB, little-endian */
+} tinyarm_display;
+
+typedef struct {
+  uint32_t magic;   /* "TARM", little-endian */
+  uint32_t version; /* 1 */
+  uint32_t state;   /* TINYARM_MACHINE_* */
+  uint32_t display_count;
+  uint64_t ram_addr; /* guest-physical */
+  uint64_t ram_size;
+  uint64_t ram_host;  /* host address of the RAM */
+  uint64_t wake_host; /* web build only (docs/VIRT.md), else 0 */
+  uint64_t stop_host; /* likewise */
+  tinyarm_display displays[2];
+} tinyarm_machine;
+
+const tinyarm_machine *tinyarm_machine_info(void);
+
+/*
+ * Thread-safe: ask the running VM to stop. tinyarm_main (and
+ * tinyarm_snapshot_save) return promptly with 78. A no-op when no VM runs.
+ * This is a hard stop: ask the guest to power off first to flush its disks.
+ */
+void tinyarm_request_stop(void);
+
+/*
+ * Live snapshots: thread-safe. Ask the running VM to save its whole state
+ * (CPU, devices, guest RAM) to `path` at its next safe point, between two
+ * guest instructions with every queued device request serviced, so the
+ * snapshot agrees with the writable drives' files at that instant.
+ *
+ * With stop = 0 the VM continues after the save; otherwise tinyarm_main
+ * returns 0 right after a successful save (and keeps running if it failed).
+ * `done` (may be NULL) is called on the VM thread with status 0 once the file
+ * is written and flushed (fsync), or < 0 if the save failed or the VM ended
+ * first. The machine stays paused until `done` returns: copy or clone the
+ * writable drives there to capture them consistently with the snapshot.
+ *
+ * Resume the file like any snapshot (`-snapshot <path>`, the same config,
+ * the same -net mode). Write to a temporary path and rename it once `done`
+ * reports success: a file cut short is rejected on open.
+ *
+ * Returns 0 when queued, -1 when no VM runs, -2 when a request is already
+ * pending, -3 for a NULL, empty or too long path.
+ */
+typedef void (*tinyarm_snapshot_done_fn)(void *ctx, int status);
+int tinyarm_snapshot_request(const char *path, int stop, tinyarm_snapshot_done_fn done, void *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TINYARM_H */

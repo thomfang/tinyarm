@@ -1,0 +1,1386 @@
+//! Multi-core machines (`-smp N`, N > 1): one host thread per emulated core, all
+//! sharing guest RAM, the device bus and a GICv3 (gicv3.zig).
+//!
+//! The boot core runs on the caller's thread, with the device hooks (virtio
+//! runtime) as before; the others start powered off and run once the guest
+//! turns them on with PSCI CPU_ON. What the cores must agree on lives here:
+//!
+//! - TLB maintenance. TLBs are per core. A broadcast TLBI asks the other cores
+//!   that may use the entries to flush; the issuer's next DSB waits until each
+//!   has, or is not running guest code (sleeping, parked, off). Every core acts
+//!   on requests between chunks of instructions. A core whose current ASID is
+//!   another one uses none of them, but may keep them for when it comes back
+//!   (Cpu.switchUserSpace): it is only told (tlbi_skipped), and nobody waits.
+//! - Decoded code. The bitmap of physical pages that hold decoded blocks and
+//!   the per-page write epochs are shared, and decoded epochs come from one
+//!   counter, so a store on any core to code any core decoded makes those blocks
+//!   stale. Each core picks up a newer epoch between chunks, at ISB and when it
+//!   takes an interrupt (the points where hardware may still run stale code
+//!   are the same: an ISB is required after cross-modifying code).
+//! - Exclusives and atomics run as host atomics (compare-and-swap for
+//!   store-exclusive), barriers as host barriers.
+//! - Devices: MMIO and the runtime hooks run under one lock; the GIC has its
+//!   own.
+const std = @import("std");
+const builtin = @import("builtin");
+const cpu_profile_options = @import("cpu_profile_options");
+const aarch64_cpu = @import("aarch64_cpu.zig");
+const fast_engine = @import("aarch64_fast.zig");
+const memory = @import("memory.zig");
+const devices = @import("devices.zig");
+const gicv3 = @import("gicv3.zig");
+const virt = @import("virt.zig");
+const hostwake = @import("hostwake.zig");
+const atomic64 = @import("atomic64.zig");
+
+pub const max_cpus = gicv3.max_cpus;
+pub const code_inv_ring_size: usize = 64;
+
+pub const CodeInvEntry = struct {
+    epoch: atomic64.Value = .init(0),
+    pa_page: atomic64.Value = .init(0),
+};
+
+/// Multi-core machines run on host threads (native OS threads, or Web Workers
+/// sharing linear memory when built as multi-threaded wasm32).
+pub const is_wasm_smp = builtin.target.cpu.arch.isWasm() and !builtin.single_threaded;
+pub const enabled = !builtin.single_threaded;
+
+pub inline fn yield() void {
+    if (comptime is_wasm_smp) {
+        _ = std.os.wasi.sched_yield();
+    } else {
+        std.Thread.yield() catch {};
+    }
+}
+
+const WasmThread = struct {
+    shared: *Shared,
+    cpu_index: u32,
+    stack_buf: []align(16) u8,
+    stack_top: usize,
+    tls_buf: []align(16) u8,
+    done: std.atomic.Value(u32) = .init(0),
+};
+
+const wasm_smp_host = if (is_wasm_smp) struct {
+    extern "tinyarm_host" fn tinyarm_wasm_spawn_cpu(cpu_index: u32, arg: usize, stack_top: usize) i32;
+    extern fn __wasm_init_tls(mem: [*]u8) void;
+
+    inline fn tlsSize() u32 {
+        return asm volatile (
+            \\ .globaltype __tls_size, i32, immutable
+            \\ global.get __tls_size
+            \\ local.set %[ret]
+            : [ret] "=r" (-> u32),
+        );
+    }
+
+    inline fn tlsAlign() u32 {
+        return asm (
+            \\ .globaltype __tls_align, i32, immutable
+            \\ global.get __tls_align
+            \\ local.set %[ret]
+            : [ret] "=r" (-> u32),
+        );
+    }
+
+    fn cpuEntry(arg: usize) callconv(.c) void {
+        const wt: *WasmThread = @ptrFromInt(arg);
+        if (wt.tls_buf.len > 0) {
+            __wasm_init_tls(wt.tls_buf.ptr);
+        }
+        cpuThread(wt.shared, wt.cpu_index);
+        wt.done.store(1, .seq_cst);
+        asm volatile (
+            \\ local.get %[ptr]
+            \\ i32.const 1
+            \\ memory.atomic.notify 0
+            \\ drop
+            :
+            : [ptr] "r" (&wt.done.raw),
+            : .{ .memory = true }
+        );
+    }
+
+    comptime {
+        @export(&cpuEntry, .{ .name = "tinyarm_wasm_cpu_entry" });
+    }
+} else struct {};
+
+pub const PowerState = enum(u32) { off, on_pending, on };
+
+/// Host thread scheduling class (Darwin QoS). On Apple silicon it is the only
+/// say a process has in where its threads run: the kernel offers no CPU
+/// affinity, but keeps background (and mostly utility) threads on the
+/// efficiency cores and prefers performance cores for the higher classes.
+pub const HostQos = enum {
+    default,
+    interactive,
+    initiated,
+    utility,
+    background,
+
+    pub fn parse(text: []const u8) ?HostQos {
+        inline for (@typeInfo(HostQos).@"enum".field_names) |name| {
+            if (std.mem.eql(u8, text, name)) return @field(HostQos, name);
+        }
+        return null;
+    }
+};
+
+/// State of one emulated core that the other cores read. Fields the owner alone writes are plain;
+/// the atomics are read by other cores.
+/// Pages a core keeps queued for TLBIs by VA from other cores; more between
+/// two services make it flush everything. 512 covers 2 MiB munmap batches
+/// without triggering full 32K TLB + xfer flushes on peer cores!
+pub const tlb_page_slots = 512;
+const full_flush_page = std.math.maxInt(u64);
+
+pub const poll_stop: u32 = 1 << 0;
+pub const poll_tlb: u32 = 1 << 1;
+pub const poll_code: u32 = 1 << 2;
+
+pub const PerCpu = struct {
+    /// Single cache-line-isolated SMP poll word checked by compiled Wasm JIT
+    /// back-edges (replaces 3 cross-core atomic loads on stop/epoch/tlb_req).
+    poll_flags: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    power: std.atomic.Value(PowerState) = .init(.off),
+    /// 1 while the core runs guest code and so may use its translations. A core
+    /// that is not running acts on TLB requests before it runs again.
+    running: std.atomic.Value(u32) = .init(0),
+    /// TLB shootdown generations: the highest one asked of this core, and the
+    /// highest it has acted on.
+    tlb_request: atomic64.Value = .init(0),
+    tlb_done: atomic64.Value = .init(0),
+    /// Highest decoded-code epoch this core has synced (cleared stale exec_cache /
+    /// RAS / decoded blocks up to). Waited on by DSB after IC IVAU / IC IALLUIS.
+    code_done: atomic64.Value = .init(1),
+    /// TLBIs by VA for this core: a ring of user pages in the order of this
+    /// core's own sequence (tlb_seq). A slot holds its sequence number once
+    /// the page in it is complete; full_flush_page asks for a full flush.
+    tlb_seq: atomic64.Value = .init(0),
+    tlb_page: [tlb_page_slots]atomic64.Value = @splat(.init(0)),
+    tlb_page_seq: [tlb_page_slots]atomic64.Value = @splat(.init(0)),
+
+    /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
+    asid: atomic64.Value = .init(0),
+    /// TLBIs for one ASID that other cores broadcast. After a skipped one the core
+    /// may no longer use what it keeps of address spaces that are not current.
+    tlbi_skipped: atomic64.Value = .init(0),
+    /// 1 once the core has cached a global mapping of a user address.
+    user_global: std.atomic.Value(u32) = .init(0),
+    /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
+    /// the boot core waits on hostwake's global waker instead.
+    waker: hostwake.Waker = .{},
+    /// Futex word, bumped to wake the core from WFI or power-off.
+    wake: std.atomic.Value(u32) = .init(0),
+    /// 1 while the core waits at a pause (pauseOthers) for a snapshot.
+    paused: std.atomic.Value(u32) = .init(0),
+    /// CPU_ON arguments, published by `power` = on_pending.
+    entry: u64 = 0,
+    context: u64 = 0,
+    thread: if (is_wasm_smp) void else ?std.Thread = if (is_wasm_smp) {} else null,
+    wasm_thread: if (is_wasm_smp) ?*WasmThread else void = if (is_wasm_smp) null else {},
+    stats: Stats = .{},
+    /// Keeps the next core's atomics off this one's cache lines.
+    _pad: [std.atomic.cache_line]u8 = undefined,
+
+    /// Queues `page` (or full_flush_page) for this core.
+    fn queueTlbPage(self: *PerCpu, page: u64) void {
+        const seq = self.tlb_seq.fetchAdd(1, .seq_cst) +% 1;
+        const slot: usize = @intCast(seq % tlb_page_slots);
+        // Readers check the sequence on both sides of reading the page.
+        self.tlb_page_seq[slot].store(0, .seq_cst);
+        self.tlb_page[slot].store(page, .seq_cst);
+        self.tlb_page_seq[slot].store(seq, .seq_cst);
+    }
+
+    /// The page queued as `seq`, or null for a full flush.
+    pub fn tlbQueuedPage(self: *PerCpu, seq: u64) ?u64 {
+        const slot: usize = @intCast(seq % tlb_page_slots);
+        if (self.tlb_page_seq[slot].load(.seq_cst) != seq) return null;
+        const page = self.tlb_page[slot].load(.seq_cst);
+        if (self.tlb_page_seq[slot].load(.seq_cst) != seq) return null;
+        return if (page == full_flush_page) null else page;
+    }
+};
+
+pub const Stats = struct {
+    irqs_taken: u64 = 0,
+    acks: u64 = 0,
+    spurious_acks: u64 = 0,
+    last_ack: u32 = 0,
+    idle_ns: u64 = 0,
+    wfi_sleeps: u64 = 0,
+    tlb_flushes: u64 = 0,
+    tlb_waits: u64 = 0,
+    tlb_wait_ns: u64 = 0,
+    /// Host CPU the thread ran on, sampled between chunks (Darwin).
+    host_cpu_samples: [64]u32 = @splat(0),
+};
+
+pub const Shared = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cpu_count: u32,
+    cpus: [max_cpus]*aarch64_cpu.Cpu = undefined,
+    per_cpu: []PerCpu,
+    mem: *memory.MachineMemory,
+    bus: *devices.DeviceBus,
+    gic: gicv3.Gic3,
+    host_qos: HostQos = .default,
+    /// Whole-machine stop: the boot core returned, the guest powered off, or a
+    /// core failed.
+    stop: std.atomic.Value(bool) = .init(false),
+    failure_mutex: std.Io.Mutex = .init,
+    failure: ?anyerror = null,
+    failed_cpu: u32 = 0,
+    tlb_generation: atomic64.Value = .init(0),
+    /// Snapshots: the boot core stops the others between chunks
+    /// (pauseOthers) while it saves the machine.
+    pause_requested: std.atomic.Value(bool) = .init(false),
+    pause_seq: std.atomic.Value(u32) = .init(0),
+    /// Decoded epochs for all cores (see the file comment).
+    /// `decoded_epoch_alloc` allocates the next epoch before `code_write_epoch`
+    /// and `fast_pages` are invalidated; `decoded_epoch` is published only after
+    /// both are updated so no reader can sync an epoch and still hit stale code.
+    decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    /// Lock-free ring of recently invalidated physical code pages indexed by
+    /// `new_epoch & (code_inv_ring_size - 1)` (`maxInt(u64)` = full flush).
+    /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
+    /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
+    code_inv_ring: [code_inv_ring_size]CodeInvEntry = @splat(.{}),
+    /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
+    fast_pages: ?*fast_engine.SharedFastPagePool = null,
+    start_ns: i96 = 0,
+    /// Shared monotonic floor for CNTVCT_EL0 across all SMP cores so cross-core
+    /// migration never observes a backwards timer tick under browser timer jitter.
+    timer_max_ticks: atomic64.Value align(std.atomic.cache_line) = .init(0),
+
+    /// Builds the machine around the boot core, which keeps its own storage
+    /// (and so its place on the caller's stack).
+    pub fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        cpu_count: u32,
+        boot_cpu: *aarch64_cpu.Cpu,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+    ) !*Shared {
+        // One core is a machine with a GICv3 too (the `virt` machine always has
+        // it; the Linux one uses its GICv2 then and needs none of this).
+        if (cpu_count < 1 or cpu_count > max_cpus) return error.InvalidCpuCount;
+        if (builtin.single_threaded) return error.SmpNeedsThreads;
+        const self = try allocator.create(Shared);
+        errdefer allocator.destroy(self);
+        const per_cpu = try allocator.alloc(PerCpu, cpu_count);
+        errdefer allocator.free(per_cpu);
+        @memset(per_cpu, .{});
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .cpu_count = cpu_count,
+            .per_cpu = per_cpu,
+            .mem = mem,
+            .bus = bus,
+            .gic = .init(io, cpu_count),
+            .fast_pages = if (comptime fast_engine.enabled)
+                try fast_engine.SharedFastPagePool.create(allocator, cpu_count)
+            else
+                null,
+            .start_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds(),
+        };
+        errdefer if (self.fast_pages) |pool| pool.destroy();
+        self.gic.kick = .{ .context = self, .func = kickFromGic };
+        self.cpus[0] = boot_cpu;
+        var created: u32 = 1;
+        errdefer for (self.cpus[1..created]) |cpu| {
+            cpu.deinit();
+            allocator.destroy(cpu);
+        };
+        while (created < cpu_count) : (created += 1) {
+            const cpu = try allocator.create(aarch64_cpu.Cpu);
+            errdefer allocator.destroy(cpu);
+            cpu.* = try aarch64_cpu.Cpu.initWithAllocator(allocator, 0, 0);
+            cpu.jit_enabled = boot_cpu.jit_enabled;
+            self.cpus[created] = cpu;
+        }
+        for (self.cpus[0..cpu_count], 0..) |cpu, index| cpu.attachSmp(self, @intCast(index));
+        // Without a waker a core falls back to the futex wait.
+        for (per_cpu[1..]) |*per| _ = per.waker.open();
+        // Secondaries start powered off (a restored snapshot overrides this).
+        for (self.cpus[1..cpu_count]) |cpu| cpu.smp_parked = true;
+        per_cpu[0].power.store(.on, .release);
+        per_cpu[0].running.store(1, .release);
+        bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu });
+        return self;
+    }
+
+    /// Starts the threads of the secondary cores (powered off until CPU_ON).
+    pub fn start(self: *Shared) !void {
+        applyHostQos(self.host_qos);
+        if (comptime is_wasm_smp) {
+            for (1..self.cpu_count) |index| {
+                const stack_size: usize = 1 << 20;
+                const stack_buf = try self.allocator.alignedAlloc(u8, .@"16", stack_size);
+                errdefer self.allocator.free(stack_buf);
+                const tls_size: usize = wasm_smp_host.tlsSize();
+                const tls_buf: []align(16) u8 = if (tls_size > 0)
+                    try self.allocator.alignedAlloc(u8, .@"16", std.mem.alignForward(usize, tls_size, @max(16, wasm_smp_host.tlsAlign())))
+                else
+                    &.{};
+                errdefer if (tls_buf.len > 0) self.allocator.free(tls_buf);
+                const wt = try self.allocator.create(WasmThread);
+                errdefer self.allocator.destroy(wt);
+                const stack_top = std.mem.alignBackward(usize, @intFromPtr(stack_buf.ptr) + stack_buf.len, 16);
+                wt.* = .{
+                    .shared = self,
+                    .cpu_index = @intCast(index),
+                    .stack_buf = stack_buf,
+                    .stack_top = stack_top,
+                    .tls_buf = tls_buf,
+                };
+                self.per_cpu[index].wasm_thread = wt;
+                const rc = wasm_smp_host.tinyarm_wasm_spawn_cpu(@intCast(index), @intFromPtr(wt), stack_top);
+                if (rc < 0) {
+                    self.per_cpu[index].wasm_thread = null;
+                    std.log.err("tinyarm: no worker for core {d} (pass -smp {d} to the web host)", .{ index, self.cpu_count });
+                    return error.SystemResources;
+                }
+            }
+            return;
+        }
+        for (1..self.cpu_count) |index| {
+            self.per_cpu[index].thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, cpuThread, .{ self, @as(u32, @intCast(index)) });
+        }
+    }
+
+    /// Stops every core and waits for their threads.
+    pub fn stopAll(self: *Shared) void {
+        self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
+        for (0..self.cpu_count) |index| self.kick(@intCast(index));
+        if (comptime is_wasm_smp) {
+            for (self.per_cpu[1..]) |*per| {
+                if (per.wasm_thread) |wt| {
+                    var waited: u32 = 0;
+                    while (wt.done.load(.seq_cst) == 0 and waited < 50) : (waited += 1) {
+                        self.io.futexWaitTimeout(u32, &wt.done.raw, 0, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+                    }
+                    if (wt.done.load(.seq_cst) != 0) {
+                        if (wt.tls_buf.len > 0) self.allocator.free(wt.tls_buf);
+                        self.allocator.free(wt.stack_buf);
+                        self.allocator.destroy(wt);
+                    }
+                    per.wasm_thread = null;
+                }
+            }
+            return;
+        }
+        for (self.per_cpu[1..]) |*per| {
+            if (per.thread) |thread| thread.join();
+            per.thread = null;
+        }
+    }
+
+    pub fn destroy(self: *Shared) void {
+        self.stopAll();
+        self.bus.detachSmp();
+        for (self.cpus[1..self.cpu_count]) |cpu| {
+            cpu.deinit();
+            self.allocator.destroy(cpu);
+        }
+        self.cpus[0].detachSmp();
+        if (self.fast_pages) |pool| {
+            pool.destroy();
+            self.fast_pages = null;
+        }
+        for (self.per_cpu[1..]) |*per| per.waker.close();
+        self.allocator.free(self.per_cpu);
+        self.allocator.destroy(self);
+    }
+
+    /// The first error a secondary core stopped with, if any.
+    pub fn takeFailure(self: *Shared) ?struct { err: anyerror, cpu: u32 } {
+        const err = self.failure orelse return null;
+        return .{ .err = err, .cpu = self.failed_cpu };
+    }
+
+    fn fail(self: *Shared, index: u32, err: anyerror) void {
+        self.failure_mutex.lockUncancelable(self.io);
+        if (self.failure == null) {
+            self.failure = err;
+            self.failed_cpu = index;
+        }
+        self.failure_mutex.unlock(self.io);
+        self.stopAll0();
+    }
+
+    /// stopAll without joining (from a core thread).
+    fn stopAll0(self: *Shared) void {
+        self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
+        for (0..self.cpu_count) |index| self.kick(@intCast(index));
+    }
+
+    pub inline fn signalPollAll(self: *Shared, bits: u32) void {
+        for (self.per_cpu) |*per| _ = per.poll_flags.fetchOr(bits, .seq_cst);
+    }
+
+    pub inline fn signalPollOthers(self: *Shared, from: u32, bits: u32) void {
+        for (self.per_cpu, 0..) |*per, index| {
+            if (index != from) _ = per.poll_flags.fetchOr(bits, .seq_cst);
+        }
+    }
+
+    /// Wakes core `index` if it sleeps (WFI, power-off).
+    pub fn kick(self: *Shared, index: u32) void {
+        const per = &self.per_cpu[index];
+        _ = per.wake.fetchAdd(1, .seq_cst);
+        if (per.running.load(.seq_cst) == 0) {
+            // Idle waits are on wakers (the boot core's also watches host
+            // input); power-off, and cores without a waker, on the futex.
+            if (index == 0) {
+                hostwake.kick();
+                if (comptime is_wasm_smp) {
+                    self.io.futexWake(u32, &per.wake.raw, 1);
+                } else if (per.power.load(.acquire) != .on) {
+                    self.io.futexWake(u32, &per.wake.raw, 1);
+                }
+            } else if (per.power.load(.acquire) == .on and per.waker.ready.load(.acquire)) {
+                per.waker.kick();
+            } else {
+                self.io.futexWake(u32, &per.wake.raw, 1);
+            }
+        }
+    }
+
+    fn kickFromGic(context: *anyopaque, index: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(context));
+        self.kick(index);
+    }
+
+    /// A virtqueue notify: the boot core's hooks service the devices.
+    fn kickBootCpu(context: *anyopaque, index: u32) void {
+        _ = index;
+        const self: *Shared = @ptrCast(@alignCast(context));
+        self.kick(0);
+    }
+
+    // -- PSCI ----------------------------------------------------------------
+
+    pub const psci_success: u64 = 0;
+    pub const psci_invalid_parameters: u64 = @bitCast(@as(i64, -2));
+    pub const psci_already_on: u64 = @bitCast(@as(i64, -4));
+    pub const psci_on_pending: u64 = @bitCast(@as(i64, -5));
+
+    pub fn cpuOn(self: *Shared, target_mpidr: u64, entry: u64, context: u64) u64 {
+        const index = gicv3.indexForAffinity(target_mpidr & 0xff_00ff_ffff, self.cpu_count) orelse return psci_invalid_parameters;
+        const per = &self.per_cpu[index];
+        switch (per.power.load(.acquire)) {
+            .on => return psci_already_on,
+            .on_pending => return psci_on_pending,
+            .off => {},
+        }
+        per.entry = entry;
+        per.context = context;
+        per.power.store(.on_pending, .release);
+        self.kick(index);
+        return psci_success;
+    }
+
+    pub fn affinityInfo(self: *Shared, target_mpidr: u64, lowest_level: u64) u64 {
+        if (lowest_level != 0) return psci_invalid_parameters;
+        const index = gicv3.indexForAffinity(target_mpidr & 0xff_00ff_ffff, self.cpu_count) orelse return psci_invalid_parameters;
+        return switch (self.per_cpu[index].power.load(.acquire)) {
+            .on => 0,
+            .off => 1,
+            .on_pending => 2,
+        };
+    }
+
+    pub fn systemOff(self: *Shared) void {
+        self.stopAll0();
+    }
+
+    /// Core `cpu` turned itself off (PSCI CPU_OFF): waits until CPU_ON or the
+    /// machine stops, then resets it to the CPU_ON entry point. The boot core
+    /// keeps running its device hooks meanwhile.
+    pub fn park(self: *Shared, cpu: *aarch64_cpu.Cpu, hooks: ?aarch64_cpu.Cpu.StepHooks) !void {
+        const per = &self.per_cpu[cpu.cpu_index];
+        // Only transition .on -> .off (CPU_OFF); never clobber an already-pending
+        // CPU_ON (.on_pending) that arrived before a newly spawned core entered park().
+        _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
+        while (!self.stop.load(.seq_cst)) {
+            per.running.store(0, .seq_cst);
+            const seq = per.wake.load(.seq_cst);
+            if (per.power.load(.acquire) == .on_pending) break;
+            const timeout_ns: u64 = if (hooks != null) std.time.ns_per_ms else 100 * std.time.ns_per_ms;
+            self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }) catch {};
+            if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, cpu, self.mem);
+        }
+        per.running.store(1, .seq_cst);
+        if (self.stop.load(.seq_cst)) {
+            cpu.power_down = true;
+            return;
+        }
+        cpu.powerOnReset(per.entry, per.context);
+        per.power.store(.on, .release);
+    }
+
+    // -- Snapshots -------------------------------------------------------------
+
+    /// Stops every other core between two chunks, or where it waits powered
+    /// off, so the boot core can save the machine. resumeOthers undoes it.
+    pub fn pauseOthers(self: *Shared) void {
+        self.pause_requested.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
+        for (1..self.cpu_count) |index| self.kick(@intCast(index));
+        for (self.per_cpu[1..]) |*per| {
+            var spins: u32 = 0;
+            while (per.paused.load(.seq_cst) == 0 and per.power.load(.seq_cst) != .off and !self.stop.load(.seq_cst)) {
+                spins += 1;
+                if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    pub fn resumeOthers(self: *Shared) void {
+        self.pause_requested.store(false, .seq_cst);
+        _ = self.pause_seq.fetchAdd(1, .seq_cst);
+        self.io.futexWake(u32, &self.pause_seq.raw, std.math.maxInt(u32));
+    }
+
+    /// A secondary core at a chunk boundary, asked to pause.
+    pub fn pausePoint(self: *Shared, cpu: *aarch64_cpu.Cpu) void {
+        const per = &self.per_cpu[cpu.cpu_index];
+        per.running.store(0, .seq_cst);
+        per.paused.store(1, .seq_cst);
+        while (self.pause_requested.load(.seq_cst) and !self.stop.load(.seq_cst)) {
+            const seq = self.pause_seq.load(.seq_cst);
+            if (!self.pause_requested.load(.seq_cst)) break;
+            self.io.futexWaitTimeout(u32, &self.pause_seq.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+        }
+        per.paused.store(0, .seq_cst);
+        per.running.store(1, .seq_cst);
+    }
+
+    /// Per-core state a snapshot keeps besides the Cpu: power and CPU_ON.
+    pub const SavedCore = extern struct { power: u32, entry: u64, context: u64 };
+
+    pub fn savedCore(self: *Shared, index: u32) SavedCore {
+        const per = &self.per_cpu[index];
+        return .{ .power = @intFromEnum(per.power.load(.acquire)), .entry = per.entry, .context = per.context };
+    }
+
+    /// After every core's Cpu was restored from a snapshot (before start).
+    pub fn afterRestore(self: *Shared, saved: []const SavedCore) !void {
+        if (saved.len != self.cpu_count) return error.SnapshotCoreCountMismatch;
+        const boot_cpu = self.cpus[0];
+        self.timer_max_ticks.store(0, .monotonic);
+        boot_cpu.timer_local_max_ticks = 0;
+        for (self.cpus[0..self.cpu_count], 0..) |cpu, index| {
+            cpu.attachSmp(self, @intCast(index));
+            // TLB and I-cache shootdown generations restart with this machine.
+            cpu.smp_tlb_done = 0;
+            cpu.smp_tlbi_targets = 0;
+            cpu.smp_ic_generation = 0;
+            cpu.smp_ic_last_page = std.math.maxInt(u64);
+            cpu.smp_ic_targets = 0;
+            // Published on TTBR/TCR writes, which a restored core has not
+            // made: without it ASID-scoped shootdowns would skip the core.
+            cpu.smpPublishAsid();
+            if (index == 0) continue;
+            // One machine clock: the boot core's.
+            cpu.timer_started = boot_cpu.timer_started;
+            cpu.timer_start_ns = boot_cpu.timer_start_ns;
+            cpu.timer_start_insn = boot_cpu.timer_start_insn;
+            cpu.timer_last_ns = boot_cpu.timer_last_ns;
+            cpu.timer_base_ticks = 0;
+            cpu.timer_sub_reads = 0;
+            cpu.timer_local_max_ticks = 0;
+            // A restored core never went through CPU_ON, which sets this:
+            // without it its counter would stand still.
+            cpu.timer_io = boot_cpu.timer_io orelse self.io;
+            const per = &self.per_cpu[index];
+            const power = std.enums.fromInt(PowerState, saved[index].power) orelse return error.SnapshotCorrupt;
+            per.power.store(power, .release);
+            per.entry = saved[index].entry;
+            per.context = saved[index].context;
+            cpu.smp_parked = power != .on;
+        }
+    }
+
+    // -- Sleeping --------------------------------------------------------------
+
+    /// WFI with nothing pending: sleeps up to `max_ns` or until kicked.
+    pub fn idle(self: *Shared, cpu: *aarch64_cpu.Cpu, max_ns: u64, hooks: ?aarch64_cpu.Cpu.StepHooks) void {
+        const per = &self.per_cpu[cpu.cpu_index];
+        const began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        per.running.store(0, .seq_cst);
+        const seq = per.wake.load(.seq_cst);
+        const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
+        // Seq-cst loads after the store above: whoever changes these and
+        // then kicks sees this core not running, or this core sees the change.
+        const nothing_pending = !self.stop.load(.seq_cst) and
+            !self.pause_requested.load(.seq_cst) and
+            self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
+            (cpu.cpu_index != 0 or !self.bus.host_work.load(.seq_cst)) and
+            (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
+        if (nothing_pending) {
+            // The boot core waits through its hooks, which also end the wait
+            // on host input; `kick` reaches it through hostwake.
+            if (idle_wait) |wait| {
+                wait(hooks.?.context, cpu, self.mem, max_ns);
+            } else if (per.waker.ready.load(.acquire)) {
+                var fds: [1]std.posix.pollfd = undefined;
+                per.waker.wait(max_ns, &fds);
+            } else {
+                var wait_ns = max_ns;
+                if (comptime is_wasm_smp) if (cpu.cpu_index == 0) {
+                    wait_ns = @min(wait_ns, 5 * std.time.ns_per_ms);
+                    // As in Runtime.idleWait: a held line waits for its end only.
+                    for (self.bus.uarts()) |uart| {
+                        if (uart.output_len > 0) wait_ns = @min(wait_ns, virt.uart_line_wait_ns);
+                    }
+                };
+                self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch {};
+            }
+            per.stats.wfi_sleeps += 1;
+        }
+        per.running.store(1, .seq_cst);
+        const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        per.stats.idle_ns += @intCast(@max(now - began, 0));
+    }
+
+    /// Marks core `index` as not running guest code across a host wait (the
+    /// boot core's device hooks), so TLB shootdowns need not wait for it.
+    pub fn beginHostWait(self: *Shared, index: u32) void {
+        self.per_cpu[index].running.store(0, .seq_cst);
+    }
+
+    pub fn endHostWait(self: *Shared, index: u32) void {
+        self.per_cpu[index].running.store(1, .seq_cst);
+    }
+
+    // -- TLB shootdown ---------------------------------------------------------
+
+    pub const TlbScope = union(enum) {
+        all,
+        /// Entries of one ASID's user (TTBR0) addresses only.
+        asid: u16,
+    };
+
+    /// A broadcast TLBI from core `from` (already flushed locally): asks the
+    /// cores that may hold affected entries to flush. Returns the generation
+    /// and the cores a following DSB waits for.
+    pub fn requestTlbFlush(self: *Shared, from: u32, scope: TlbScope, page: ?u64) struct { generation: u64, targets: u64 } {
+        const generation = self.tlb_generation.fetchAdd(1, .seq_cst) + 1;
+        var targets: u64 = 0;
+        for (self.per_cpu, 0..) |*per, index| {
+            if (index == from) continue;
+            switch (scope) {
+                .all => {},
+                .asid => |asid| {
+                    // First, so that a core which changes to this ASID now is
+                    // either asked below or sees the count (switchUserSpace).
+                    _ = per.tlbi_skipped.fetchAdd(1, .seq_cst);
+                    // By address it is for global mappings too, whatever the ASID.
+                    const global = page != null and per.user_global.load(.seq_cst) != 0;
+                    if (per.asid.load(.seq_cst) != asid and !global) continue;
+                },
+            }
+            per.queueTlbPage(page orelse full_flush_page);
+            _ = per.tlb_request.fetchMax(generation, .seq_cst);
+            _ = per.poll_flags.fetchOr(poll_tlb, .seq_cst);
+            targets |= @as(u64, 1) << @intCast(index);
+        }
+        return .{ .generation = generation, .targets = targets };
+    }
+
+    /// DSB after broadcast TLBIs: waits until every target acted on what
+    /// was asked of it (up to `generation`) or stopped running guest code.
+    /// Acts on requests to `cpu` meanwhile, so two cores waiting for each
+    /// other both get through.
+    pub fn waitTlbFlush(self: *Shared, cpu: *aarch64_cpu.Cpu, generation: u64, targets: u64) void {
+        var pending = targets;
+        var spins: u32 = 0;
+        var wait_began: ?i96 = null;
+        while (pending != 0) {
+            var mask = pending;
+            while (mask != 0) {
+                const index: u32 = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                const per = &self.per_cpu[index];
+                // `generation` is the newest of the TLBIs since the last DSB,
+                // and an ASID-scoped one may have skipped this core: what it
+                // was asked for is its request, which our earlier TLBIs raised.
+                // Waiting for `generation` itself would wait forever then.
+                const want = @min(generation, per.tlb_request.load(.seq_cst));
+                if (per.tlb_done.load(.seq_cst) >= want or per.running.load(.seq_cst) == 0) {
+                    pending &= ~(@as(u64, 1) << @intCast(index));
+                }
+            }
+            if (pending == 0 or self.stop.load(.monotonic)) break;
+            if (wait_began == null) wait_began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+            cpu.smpServiceTlb();
+            cpu.smpSyncDecodedEpoch();
+            spins += 1;
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
+        }
+        if (wait_began) |begin| {
+            const per = &self.per_cpu[cpu.cpu_index];
+            per.stats.tlb_waits += 1;
+            const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+            per.stats.tlb_wait_ns += @intCast(@max(now - begin, 0));
+        }
+    }
+
+    /// DSB after broadcast IC IVAU / IC IALLUIS: waits until every target
+    /// core has synced decoded_epoch >= `generation` (flushing its exec_cache,
+    /// RAS, and decoded blocks) or stopped running guest code. Services both
+    /// TLB and code flushes on `cpu` meanwhile so mutual waits cannot deadlock.
+    pub fn waitCodeFlush(self: *Shared, cpu: *aarch64_cpu.Cpu, generation: u64, targets: u64) void {
+        var pending = targets;
+        var spins: u32 = 0;
+        while (pending != 0) {
+            var mask = pending;
+            while (mask != 0) {
+                const index: u32 = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                const per = &self.per_cpu[index];
+                if (per.code_done.load(.seq_cst) >= generation or per.running.load(.seq_cst) == 0) {
+                    pending &= ~(@as(u64, 1) << @intCast(index));
+                }
+            }
+            if (pending == 0 or self.stop.load(.monotonic)) break;
+            cpu.smpServiceTlb();
+            cpu.smpSyncDecodedEpoch();
+            spins += 1;
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
+        }
+    }
+
+    // -- Devices ---------------------------------------------------------------
+
+    /// Hook wrapper for the boot core: the device runtime runs under the bus
+    /// lock, as not-running guest code.
+    pub const HookContext = struct {
+        shared: *Shared,
+        inner: aarch64_cpu.Cpu.StepHooks,
+
+        pub fn hooks(self: *HookContext) aarch64_cpu.Cpu.StepHooks {
+            return .{
+                .context = self,
+                .after_step = afterStep,
+                .interval = self.inner.interval,
+                .idle_wait = if (self.inner.idle_wait != null) idleWait else null,
+            };
+        }
+
+        /// Not under the device lock: the wait reads queue state other cores
+        /// may change, which only decides whether to wake.
+        fn idleWait(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, max_ns: u64) void {
+            const self: *HookContext = @ptrCast(@alignCast(context));
+            self.inner.idle_wait.?(self.inner.context, cpu, mem, max_ns);
+        }
+
+        fn afterStep(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) anyerror!void {
+            const self: *HookContext = @ptrCast(@alignCast(context));
+            const shared = self.shared;
+            shared.beginHostWait(cpu.cpu_index);
+            defer shared.endHostWait(cpu.cpu_index);
+            shared.bus.lockDevices();
+            defer shared.bus.unlockDevices();
+            try self.inner.after_step(self.inner.context, cpu, mem);
+        }
+    };
+
+    // -- Reports ---------------------------------------------------------------
+
+    pub fn sampleHostCpu(self: *Shared, index: u32) void {
+        const host = currentHostCpu() orelse return;
+        const samples = &self.per_cpu[index].stats.host_cpu_samples;
+        samples[@min(host, samples.len - 1)] +|= 1;
+    }
+
+    pub fn printStats(self: *Shared, writer: *std.Io.Writer) !void {
+        const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        const wall_ns: u64 = @intCast(@max(now - self.start_ns, 1));
+        try writer.print("tinyarm: smp {d} cores, host qos {t}, {d:.3} s\n", .{ self.cpu_count, self.host_qos, @as(f64, @floatFromInt(wall_ns)) / 1e9 });
+        var total_insns: u64 = 0;
+        for (self.cpus[0..self.cpu_count], self.per_cpu, 0..) |cpu, *per, index| {
+            total_insns +%= cpu.insn_counter;
+            const busy = 100.0 - @min(100.0, 100.0 * @as(f64, @floatFromInt(per.stats.idle_ns)) / @as(f64, @floatFromInt(wall_ns)));
+            try writer.print("tinyarm: core {d}: pc=0x{x} el={d} daif=0x{x} pmr=0x{x} signal=0x{x}, {d} insns ({d:.0} MIPS busy), busy {d:.1}%, irqs {d} acks {d} spurious {d} last {d}, wfi sleeps {d}, tlb flushes {d}, tlb waits {d} ({d} us)", .{
+                index,
+                cpu.pc,
+                cpu.current_el,
+                cpu.daif,
+                cpu.icc_pmr_el1,
+                self.gic.signal[index].val.load(.monotonic),
+                cpu.insn_counter,
+                @as(f64, @floatFromInt(cpu.insn_counter)) / @max(1.0, (busy / 100.0) * @as(f64, @floatFromInt(wall_ns)) / 1e3),
+                busy,
+                per.stats.irqs_taken,
+                per.stats.acks,
+                per.stats.spurious_acks,
+                per.stats.last_ack,
+                per.stats.wfi_sleeps,
+                per.stats.tlb_flushes,
+                per.stats.tlb_waits,
+                per.stats.tlb_wait_ns / 1000,
+            });
+            // Decoded-block cache refills, and those that evicted another block
+            // (-Druntime-profile builds).
+            if (cpu_profile_options.runtime_profile_enabled)
+                try writer.print(", decoded fills {d} conflicts {d}", .{ cpu.decoded_fills, cpu.decoded_conflicts });
+            var any = false;
+            for (per.stats.host_cpu_samples, 0..) |count, host| {
+                if (count == 0) continue;
+                if (!any) try writer.writeAll(", host cpus");
+                any = true;
+                try writer.print(" {d}:{d}", .{ host, count });
+            }
+            try writer.writeByte('\n');
+        }
+        try writer.print("tinyarm: smp total {d} insns, {d:.0} MIPS\n", .{ total_insns, @as(f64, @floatFromInt(total_insns)) / (@as(f64, @floatFromInt(wall_ns)) / 1e3) });
+    }
+};
+
+fn cpuThread(shared: *Shared, index: u32) void {
+    applyHostQos(shared.host_qos);
+    const cpu = shared.cpus[index];
+    cpu.runForWithHooks(shared.mem, std.math.maxInt(u64), null) catch |err| {
+        std.log.err("tinyarm: cpu{d} stopped at pc=0x{x} with {t}", .{ index, cpu.pc, err });
+        shared.fail(index, err);
+        return;
+    };
+    // The guest powered the machine off.
+    shared.stopAll0();
+}
+
+const darwin_qos = struct {
+    const user_interactive: c_uint = 0x21;
+    const user_initiated: c_uint = 0x19;
+    const default: c_uint = 0x15;
+    const utility: c_uint = 0x11;
+    const background: c_uint = 0x09;
+    extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
+    extern "c" fn pthread_cpu_number_np(cpu_number_out: *usize) c_int;
+};
+
+/// Prepares the calling thread to run a core: `qos` on Darwin, the minimum
+/// timer slack on Linux.
+pub fn applyHostQos(qos: HostQos) void {
+    if (comptime builtin.target.os.tag == .linux) {
+        // Linux delays timeouts by the thread's timer slack (50 us by
+        // default); guest high-resolution timers want them on time.
+        _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+        return;
+    }
+    if (comptime !builtin.target.os.tag.isDarwin()) return;
+    const class: c_uint = switch (qos) {
+        .default => return,
+        .interactive => darwin_qos.user_interactive,
+        .initiated => darwin_qos.user_initiated,
+        .utility => darwin_qos.utility,
+        .background => darwin_qos.background,
+    };
+    _ = darwin_qos.pthread_set_qos_class_self_np(class, 0);
+}
+
+/// The host CPU the calling thread runs on, where the host says.
+pub fn currentHostCpu() ?usize {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var number: usize = 0;
+        if (darwin_qos.pthread_cpu_number_np(&number) != 0) return null;
+        return number;
+    }
+    if (comptime builtin.target.os.tag == .linux) {
+        var cpu: usize = 0;
+        if (std.os.linux.getcpu(&cpu, null) != 0) return null;
+        return cpu;
+    }
+    return null;
+}
+
+/// Host barriers for guest DMB/DSB and acquire/release accesses. Inline asm
+/// so neither the compiler nor the host CPU moves memory accesses across.
+pub inline fn fenceFull() void {
+    switch (builtin.target.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .wasm32, .wasm64 => if (comptime !builtin.single_threaded) {
+            asm volatile ("atomic.fence" ::: .{ .memory = true });
+        },
+        else => {
+            var dummy: u32 = 0;
+            _ = @atomicRmw(u32, &dummy, .Add, 0, .seq_cst);
+        },
+    }
+}
+
+/// Orders earlier loads before later loads and stores (acquire).
+pub inline fn fenceAcquire() void {
+    switch (builtin.target.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("" ::: .{ .memory = true }),
+        else => fenceFull(),
+    }
+}
+
+/// Orders earlier stores before later stores (DMB ISHST).
+pub inline fn fenceStore() void {
+    switch (builtin.target.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("" ::: .{ .memory = true }),
+        else => fenceFull(),
+    }
+}
+
+/// Orders earlier loads and stores before later stores (release).
+pub inline fn fenceRelease() void {
+    switch (builtin.target.cpu.arch) {
+        .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("" ::: .{ .memory = true }),
+        else => fenceFull(),
+    }
+}
+
+fn emitTestMovz64(rd: u5, imm16: u16, shift: u6) u32 {
+    return 0xd280_0000 | (@as(u32, shift / 16) << 21) | (@as(u32, imm16) << 5) | rd;
+}
+
+fn emitTestMovk64(rd: u5, imm16: u16, shift: u6) u32 {
+    return 0xf280_0000 | (@as(u32, shift / 16) << 21) | (@as(u32, imm16) << 5) | rd;
+}
+
+fn emitTestLoadImm64(buf: *[64]u32, idx: *usize, rd: u5, val: u64) void {
+    buf[idx.*] = emitTestMovz64(rd, @truncate(val), 0);
+    idx.* += 1;
+    inline for (.{ 16, 32, 48 }) |sh| {
+        const part: u16 = @truncate(val >> sh);
+        if (part != 0) {
+            buf[idx.*] = emitTestMovk64(rd, part, sh);
+            idx.* += 1;
+        }
+    }
+}
+
+fn emitTestBcond(cond: u4, rel: i32) u32 {
+    return 0x5400_0000 | ((@as(u32, @bitCast(rel)) & 0x7_ffff) << 5) | cond;
+}
+
+fn emitTestB(rel: i32) u32 {
+    return 0x1400_0000 | (@as(u32, @bitCast(rel)) & 0x03ff_ffff);
+}
+
+fn runSmpCrossCoreJitTest(fast_enabled: bool, use_ialluis: bool) !void {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ram_base: u64 = @import("boot.zig").ram_base_addr;
+    const ram_size: usize = 256 * 1024;
+    const core0_pc: u64 = ram_base + 0x0000;
+    const core1_pc: u64 = ram_base + 0x1000;
+    const jit_page: u64 = ram_base + 0x2000; // Shared 4 KiB JIT page (warm helper at +0, slots at +0x100..+0xf00)
+    const mbox_pub: u64 = ram_base + 0x4000; // packed: (seq << 48) | slot_addr
+    const mbox_ack: u64 = ram_base + 0x4008; // Core 1 acks seq
+    const mbox_err: u64 = ram_base + 0x4010; // Non-zero if mismatch
+    const rounds: u16 = 64;
+
+    const ram = try allocator.alignedAlloc(u8, .@"16", ram_size);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{
+        .low_ram = &.{},
+        .ram = ram,
+        .devices = &bus,
+    };
+
+    // Warm helper at jit_page + 0: `add x0, x0, #1; ret`
+    try mem.writeInt(u32, jit_page + 0, 0x9100_0400);
+    try mem.writeInt(u32, jit_page + 4, 0xd65f_03c0);
+    // Slots jit_page + 0x100..0xf80 remain 0x0000_0000 (UDF #0!) until Core 0 writes them.
+
+    // Core 0 program:
+    //   PSCI CPU_ON(1, core1_pc, 0)
+    //   for x20 = 1..rounds:
+    //     slot = jit_page + 0x100 + ((x20 & 31) << 6)
+    //     w2 = 0xd2800000 | (x20 << 5)   // movz x0, #round
+    //     w3 = 0xd65f03c0                // ret
+    //     str w2, [slot]; str w3, [slot+4]
+    //     dc cvau, slot; dsb ish; (ic ivau, slot | ic ialluis); dsb ish; isb
+    //     stlr (x20 << 48) | slot, [mbox_pub]
+    //     wait until ldar [mbox_ack] == x20 (or [mbox_err] != 0)
+    //   PSCI SYSTEM_OFF
+    var c0: [64]u32 = undefined;
+    var n0: usize = 0;
+    // PSCI CPU_ON: x0 = 0xc400_0003, x1 = 1, x2 = core1_pc, x3 = 0, hvc #0
+    emitTestLoadImm64(&c0, &n0, 0, 0xc400_0003);
+    c0[n0] = emitTestMovz64(1, 1, 0);
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 2, core1_pc);
+    c0[n0] = emitTestMovz64(3, 0, 0);
+    n0 += 1;
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+    // Constants: x19 = jit_page + 0x100, x21 = mbox_pub, x22 = mbox_ack, x23 = 0xd2800000, x24 = 0xd65f03c0, x25 = rounds
+    emitTestLoadImm64(&c0, &n0, 19, jit_page + 0x100);
+    emitTestLoadImm64(&c0, &n0, 21, mbox_pub);
+    emitTestLoadImm64(&c0, &n0, 22, mbox_ack);
+    emitTestLoadImm64(&c0, &n0, 23, 0xd280_0000);
+    emitTestLoadImm64(&c0, &n0, 24, 0xd65f_03c0);
+    c0[n0] = emitTestMovz64(25, rounds, 0);
+    n0 += 1;
+    c0[n0] = emitTestMovz64(20, 1, 0); // round = 1
+    n0 += 1;
+    c0[n0] = emitTestMovz64(26, 31, 0); // mask 31 (so slots are allocated then overwritten!)
+    n0 += 1;
+
+    const c0_loop = n0;
+    c0[n0] = 0x8a1a_0284; // and x4, x20, x26
+    n0 += 1;
+    c0[n0] = 0xd37a_e484; // lsl x4, x4, #6 (ubfm x4, x4, #58, #57)
+    n0 += 1;
+    c0[n0] = 0x8b04_0264; // add x4, x19, x4 (slot addr)
+    n0 += 1;
+    c0[n0] = 0xaa14_16e2; // orr x2, x23, x20, lsl #5  -> movz x0, #round
+    n0 += 1;
+    c0[n0] = 0xb900_0082; // str w2, [x4, #0]
+    n0 += 1;
+    c0[n0] = 0xb900_0498; // str w24, [x4, #4]
+    n0 += 1;
+    c0[n0] = 0xd50b_7b24; // dc cvau, x4
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = if (use_ialluis) 0xd508_711f else 0xd50b_7524; // ic ialluis / ic ivau, x4
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd503_3fdf; // isb
+    n0 += 1;
+    c0[n0] = 0xaa14_c085; // orr x5, x4, x20, lsl #48
+    n0 += 1;
+    c0[n0] = 0xc89f_fea5; // stlr x5, [x21]
+    n0 += 1;
+    const c0_wait = n0;
+    c0[n0] = 0xc8df_fec6; // ldar x6, [x22] (mbox_ack)
+    n0 += 1;
+    c0[n0] = 0xeb14_00df; // cmp x6, x20
+    n0 += 1;
+    c0[n0] = emitTestBcond(1, @as(i32, @intCast(c0_wait)) - @as(i32, @intCast(n0))); // b.ne c0_wait
+    n0 += 1;
+    c0[n0] = 0x9100_0694; // add x20, x20, #1
+    n0 += 1;
+    c0[n0] = 0xeb19_029f; // cmp x20, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(13, @as(i32, @intCast(c0_loop)) - @as(i32, @intCast(n0))); // b.le c0_loop
+    n0 += 1;
+    // PSCI SYSTEM_OFF: x0 = 0x8400_0008, hvc #0
+    emitTestLoadImm64(&c0, &n0, 0, 0x8400_0008);
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+
+    for (c0[0..n0], 0..) |word, i| {
+        try mem.writeInt(u32, core0_pc + i * 4, word);
+    }
+
+    // Core 1 program (NO ISB anywhere!):
+    //   x19 = jit_page (warm helper), x20 = 0 (last_seq), x21 = mbox_pub, x22 = mbox_ack, x23 = mbox_err, x24 = 0x0000_ffff_ffff_ffff
+    //   loop:
+    //     blr x19              // keep jit_page hot in Core 1's exec_cache!
+    //     ldar x5, [x21]
+    //     lsr x6, x5, #48      // seq
+    //     cmp x6, x20
+    //     b.ls loop
+    //     and x7, x5, x24      // slot_addr
+    //     blr x7               // NO ISB! Must see newly written movz x0, #seq; ret!
+    //     cmp x0, x6
+    //     b.eq ok
+    //     str x0, [x23]        // record mismatch
+    //   ok:
+    //     mov x20, x6
+    //     stlr x20, [x22]
+    //     b loop
+    var c1: [64]u32 = undefined;
+    var n1: usize = 0;
+    emitTestLoadImm64(&c1, &n1, 19, jit_page);
+    c1[n1] = emitTestMovz64(20, 0, 0);
+    n1 += 1;
+    emitTestLoadImm64(&c1, &n1, 21, mbox_pub);
+    emitTestLoadImm64(&c1, &n1, 22, mbox_ack);
+    emitTestLoadImm64(&c1, &n1, 23, mbox_err);
+    emitTestLoadImm64(&c1, &n1, 24, 0x0000_ffff_ffff_ffff);
+
+    const c1_loop = n1;
+    c1[n1] = 0xd63f_0260; // blr x19 (warm helper at jit_page + 0)
+    n1 += 1;
+    c1[n1] = 0xc8df_fea5; // ldar x5, [x21]
+    n1 += 1;
+    c1[n1] = 0xd370_fca6; // lsr x6, x5, #48
+    n1 += 1;
+    c1[n1] = 0xeb14_00df; // cmp x6, x20
+    n1 += 1;
+    c1[n1] = emitTestBcond(9, @as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1))); // b.ls c1_loop
+    n1 += 1;
+    c1[n1] = 0x8a18_00a7; // and x7, x5, x24
+    n1 += 1;
+    c1[n1] = 0xd63f_00e0; // blr x7 (NO ISB!)
+    n1 += 1;
+    c1[n1] = 0xeb06_001f; // cmp x0, x6
+    n1 += 1;
+    c1[n1] = emitTestBcond(0, 2); // b.eq +2 (skip str)
+    n1 += 1;
+    c1[n1] = 0xf900_02e0; // str x0, [x23]
+    n1 += 1;
+    c1[n1] = 0xaa06_03f4; // mov x20, x6
+    n1 += 1;
+    c1[n1] = 0xc89f_fed4; // stlr x20, [x22]
+    n1 += 1;
+    c1[n1] = emitTestB(@as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+
+    for (c1[0..n1], 0..) |word, i| {
+        try mem.writeInt(u32, core1_pc + i * 4, word);
+    }
+
+    var boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, core0_pc, ram_base + 0x8000);
+    defer boot_cpu.deinit();
+    boot_cpu.fast_enabled = fast_enabled;
+
+    const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
+    defer shared.destroy();
+    try shared.start();
+
+    try boot_cpu.runForWithHooks(&mem, 50_000_000, null);
+    shared.stopAll();
+
+    try std.testing.expect(shared.takeFailure() == null);
+    try std.testing.expectEqual(@as(u64, rounds), try mem.readInt(u64, mbox_ack, .read));
+    try std.testing.expectEqual(@as(u64, 0), try mem.readInt(u64, mbox_err, .read));
+}
+
+fn runSmpMutualIcDsbTest(fast_enabled: bool) !void {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ram_base: u64 = @import("boot.zig").ram_base_addr;
+    const ram_size: usize = 256 * 1024;
+    const core0_pc: u64 = ram_base + 0x0000;
+    const core1_pc: u64 = ram_base + 0x1000;
+    const jit_page: u64 = ram_base + 0x2000;
+    const slot0: u64 = jit_page + 0x100;
+    const slot1: u64 = jit_page + 0x200;
+    const done1_addr: u64 = ram_base + 0x4000;
+    const rounds: u16 = 40;
+
+    const ram = try allocator.alignedAlloc(u8, .@"16", ram_size);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{
+        .low_ram = &.{},
+        .ram = ram,
+        .devices = &bus,
+    };
+
+    // Initial valid functions in both slots so both cores can execute jit_page immediately.
+    try mem.writeInt(u32, slot0, 0xd280_0000); // movz x0, #0
+    try mem.writeInt(u32, slot0 + 4, 0xd65f_03c0); // ret
+    try mem.writeInt(u32, slot1, 0xd280_0000); // movz x0, #0
+    try mem.writeInt(u32, slot1 + 4, 0xd65f_03c0); // ret
+
+    // Both cores simultaneously rewrite their own slot on the same page,
+    // issue IC IVAU + DSB ISH, and execute their slot across `rounds` iterations.
+    var c0: [64]u32 = undefined;
+    var n0: usize = 0;
+    emitTestLoadImm64(&c0, &n0, 0, 0xc400_0003);
+    c0[n0] = emitTestMovz64(1, 1, 0);
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 2, core1_pc);
+    c0[n0] = emitTestMovz64(3, 0, 0);
+    n0 += 1;
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 19, slot0);
+    emitTestLoadImm64(&c0, &n0, 21, done1_addr);
+    emitTestLoadImm64(&c0, &n0, 23, 0xd280_0000);
+    emitTestLoadImm64(&c0, &n0, 24, 0xd65f_03c0);
+    c0[n0] = emitTestMovz64(25, rounds, 0);
+    n0 += 1;
+    c0[n0] = emitTestMovz64(20, 1, 0);
+    n0 += 1;
+    const c0_loop = n0;
+    c0[n0] = 0xaa14_16e2; // orr x2, x23, x20, lsl #5
+    n0 += 1;
+    c0[n0] = 0xb900_0262; // str w2, [x19]
+    n0 += 1;
+    c0[n0] = 0xb900_0678; // str w24, [x19, #4]
+    n0 += 1;
+    c0[n0] = 0xd50b_7b33; // dc cvau, x19
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd50b_7533; // ic ivau, x19
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd503_3fdf; // isb
+    n0 += 1;
+    c0[n0] = 0xd63f_0260; // blr x19
+    n0 += 1;
+    c0[n0] = 0x9100_0694; // add x20, x20, #1
+    n0 += 1;
+    c0[n0] = 0xeb19_029f; // cmp x20, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(13, @as(i32, @intCast(c0_loop)) - @as(i32, @intCast(n0)));
+    n0 += 1;
+    // Wait for Core 1 to finish all rounds too
+    const c0_wait = n0;
+    c0[n0] = 0xc8df_fea6; // ldar x6, [x21]
+    n0 += 1;
+    c0[n0] = 0xeb19_00df; // cmp x6, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(1, @as(i32, @intCast(c0_wait)) - @as(i32, @intCast(n0)));
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 0, 0x8400_0008);
+    c0[n0] = 0xd400_0002; // hvc #0 (SYSTEM_OFF)
+    n0 += 1;
+
+    var c1: [64]u32 = undefined;
+    var n1: usize = 0;
+    emitTestLoadImm64(&c1, &n1, 19, slot1);
+    emitTestLoadImm64(&c1, &n1, 21, done1_addr);
+    emitTestLoadImm64(&c1, &n1, 23, 0xd280_0000);
+    emitTestLoadImm64(&c1, &n1, 24, 0xd65f_03c0);
+    c1[n1] = emitTestMovz64(25, rounds, 0);
+    n1 += 1;
+    c1[n1] = emitTestMovz64(20, 1, 0);
+    n1 += 1;
+    const c1_loop = n1;
+    c1[n1] = 0xaa14_16e2;
+    n1 += 1;
+    c1[n1] = 0xb900_0262;
+    n1 += 1;
+    c1[n1] = 0xb900_0678;
+    n1 += 1;
+    c1[n1] = 0xd50b_7b33; // dc cvau, x19
+    n1 += 1;
+    c1[n1] = 0xd503_3b9f; // dsb ish
+    n1 += 1;
+    c1[n1] = 0xd50b_7533; // ic ivau, x19
+    n1 += 1;
+    c1[n1] = 0xd503_3b9f; // dsb ish
+    n1 += 1;
+    c1[n1] = 0xd503_3fdf; // isb
+    n1 += 1;
+    c1[n1] = 0xd63f_0260; // blr x19
+    n1 += 1;
+    c1[n1] = 0x9100_0694;
+    n1 += 1;
+    c1[n1] = 0xeb19_029f;
+    n1 += 1;
+    c1[n1] = emitTestBcond(13, @as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+    c1[n1] = 0xc89f_feb9; // stlr x25, [x21] (done1 = rounds)
+    n1 += 1;
+    const c1_park = n1;
+    c1[n1] = emitTestB(@as(i32, @intCast(c1_park)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+
+    for (c0[0..n0], 0..) |word, i| try mem.writeInt(u32, core0_pc + i * 4, word);
+    for (c1[0..n1], 0..) |word, i| try mem.writeInt(u32, core1_pc + i * 4, word);
+
+    var boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, core0_pc, ram_base + 0x8000);
+    defer boot_cpu.deinit();
+    boot_cpu.fast_enabled = fast_enabled;
+
+    const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
+    defer shared.destroy();
+    try shared.start();
+
+    try boot_cpu.runForWithHooks(&mem, 50_000_000, null);
+    shared.stopAll();
+
+    try std.testing.expect(shared.takeFailure() == null);
+    try std.testing.expectEqual(@as(u64, rounds), try mem.readInt(u64, done1_addr, .read));
+}
+
+test "smp cross-core JIT publication into hot page without reader ISB (IC IVAU)" {
+    try runSmpCrossCoreJitTest(true, false);
+    try runSmpCrossCoreJitTest(false, false);
+}
+
+test "smp cross-core JIT publication into hot page without reader ISB (IC IALLUIS)" {
+    try runSmpCrossCoreJitTest(true, true);
+    try runSmpCrossCoreJitTest(false, true);
+}
+
+test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
+    try runSmpMutualIcDsbTest(true);
+    try runSmpMutualIcDsbTest(false);
+}
+
+test "a core keeps no address space that a TLBI of another core may still be for" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const ram_base = @import("boot.zig").ram_base_addr;
+    const ram = try allocator.alignedAlloc(u8, .@"16", 0x10000);
+    defer allocator.free(ram);
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{ .low_ram = &.{}, .ram = ram, .devices = &bus };
+    var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, ram_base, 0);
+    defer cpu.deinit();
+    const shared = try Shared.create(allocator, std.testing.io, 2, &cpu, &mem, &bus);
+    defer shared.destroy();
+    const ttbr = struct {
+        fn ttbr(asid: u64) u64 {
+            return asid << 48 | asid << 12;
+        }
+    }.ttbr;
+    const kept = struct {
+        fn kept(of: *const aarch64_cpu.Cpu, asid: u16) bool {
+            for (of.user_spaces) |space| {
+                if (space.asid == asid and space.cache_epoch == of.cache_epoch) return true;
+            }
+            return false;
+        }
+    }.kept;
+
+    for (1..4) |asid| _ = cpu.writeTtbr0Fast(ttbr(asid));
+    try std.testing.expect(kept(&cpu, 1));
+
+    // Asked for the whole ASID, as it runs it: what it keeps goes when it answers,
+    // and only then.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
+    cpu.smpServiceTlb();
+    try std.testing.expect(!kept(&cpu, 1));
+    _ = cpu.writeTtbr0Fast(ttbr(4));
+    try std.testing.expect(kept(&cpu, 3));
+
+    // Told, as it runs ASID 4: they go at the next switch.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
+    cpu.smpServiceTlb();
+    try std.testing.expect(kept(&cpu, 3));
+    _ = cpu.writeTtbr0Fast(ttbr(5));
+    try std.testing.expect(!kept(&cpu, 3));
+
+    // Asked for one page of ASID 5, while the other core has counted a TLBI for
+    // another page and not yet looked which ASID runs here. It finds ASID 6, and
+    // does not ask: so ASID 5 may not be kept.
+    _ = shared.requestTlbFlush(1, .{ .asid = 5 }, ram_base);
+    _ = shared.per_cpu[0].tlbi_skipped.fetchAdd(1, .seq_cst);
+    cpu.smpServiceTlb();
+    _ = cpu.writeTtbr0Fast(ttbr(6));
+    try std.testing.expect(!kept(&cpu, 5));
+}

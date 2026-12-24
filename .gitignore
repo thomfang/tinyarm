@@ -1,0 +1,18 @@
+# Build products
+/tinyarm
+reference/tinyarm
+libtinyarm.a
+build_filelist
+splitimg
+*.o
+*.d
+zig-out/
+.zig-cache/
+.tools/
+/var/
+
+.DS_Store
+.codex
+
+# device-perf results, apps, traces (tools/device-perf)
+/.perf-lab/
