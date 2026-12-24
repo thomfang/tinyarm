@@ -61,6 +61,8 @@ const Header = extern struct {
     ram_offset: u64,
     blob_offset: u64,
     blob_len: u64,
+    /// Host real time (unix ns) when the state was captured. 0 in old snapshots.
+    real_time_unix_ns: u64,
 };
 
 /// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
@@ -167,6 +169,10 @@ pub const SaveStats = struct {
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !SaveStats {
     var stats: SaveStats = .{};
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    const real_now_ns: u64 = blk: {
+        const t = std.Io.Timestamp.now(io, .real).toNanoseconds();
+        break :blk if (t > 0) @intCast(t) else 0;
+    };
     if (!supported) return error.SnapshotUnsupported;
     // The `virt` machine's UARTs, clock and transports are not in the file.
     if (machine.devices.virt_devices != null) return error.SnapshotMachineUnsupported;
@@ -211,7 +217,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         try fresh.writePositionalAll(io, &zero, 0);
         try fresh.writePositionalAll(io, state, header_size);
         try writeRamSparse(io, fresh, ram, ram_offset, &stats);
-        try writeHeader(io, fresh, sparse_magic, pack_identity, ram.len, ram_offset, state.len);
+        try writeHeader(io, fresh, sparse_magic, pack_identity, ram.len, ram_offset, state.len, real_now_ns);
         stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
         return stats;
     }
@@ -224,12 +230,12 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         break :fresh fresh;
     };
     defer file.close(io);
-    try writeHeader(io, file, magic, pack_identity, ram.len, ram_offset, state.len);
+    try writeHeader(io, file, magic, pack_identity, ram.len, ram_offset, state.len, real_now_ns);
     stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
     return stats;
 }
 
-fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
+fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64, real_time_unix_ns: u64) !void {
     const header: Header = .{
         .magic = file_magic,
         .layout_hash = layout_hash,
@@ -238,6 +244,7 @@ fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: 
         .ram_offset = ram_offset,
         .blob_offset = header_size,
         .blob_len = blob_len,
+        .real_time_unix_ns = real_time_unix_ns,
     };
     try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
 }
@@ -538,6 +545,14 @@ pub const Snapshot = struct {
         if (machine_cores != parts.cores) return error.SnapshotCoreCountMismatch;
         try machine.cpu.restoreSnapshotBytes(parts.cpu);
         machine.cpu.rebaseTimer(aarch64_cpu.hostAwakeNs(io));
+        // Advance the guest clock by the wall-clock time the snapshot sat on
+        // disk, so a resumed guest's wall clock is the real one (the rebase
+        // above deliberately keeps the guest clock continuous).
+        if (self.header.real_time_unix_ns != 0) {
+            const now_real = std.Io.Timestamp.now(io, .real).toNanoseconds();
+            const elapsed: i96 = now_real - @as(i96, @intCast(self.header.real_time_unix_ns));
+            if (elapsed > 0) machine.cpu.advanceClockBy(elapsed);
+        }
         if (smpOf(machine)) |shared| {
             var saved: [smp.max_cpus]smp.Shared.SavedCore = undefined;
             saved[0] = .{ .power = @backingInt(smp.PowerState.on), .entry = 0, .context = 0 };

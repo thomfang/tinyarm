@@ -2189,6 +2189,18 @@ pub const Cpu = struct {
         self.timer_local_max_ticks = 0;
     }
 
+    /// Snapshot resume with wall-clock catch-up: after rebaseTimer, move the
+    /// guest clock forward by the time the snapshot sat on disk (`elapsed_ns`)
+    /// so the guest's wall clock is the real one again.
+    pub fn advanceClockBy(self: *Cpu, elapsed_ns: i96) void {
+        if (!self.timer_started) return;
+        if (elapsed_ns <= 0) return;
+        self.timer_start_ns -= elapsed_ns;
+        self.timer_base_ticks = 0;
+        self.timer_sub_reads = 0;
+        self.timer_local_max_ticks = 0;
+    }
+
     pub fn deinit(self: *Cpu) void {
         if (comptime wasm_jit.enabled) {
             if (self.wasm_jit) |wj| {
