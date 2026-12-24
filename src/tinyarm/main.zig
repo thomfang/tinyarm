@@ -566,7 +566,7 @@ pub fn run(init: std.process.Init) !u8 {
             shared.beginHostWait(0);
             shared.pauseOthers();
         }
-        _ = try snapshot.save(allocator, io, path, machine, loaded.identity);
+        _ = try snapshot.save(allocator, io, path, machine, loaded.identity, 0);
         return 0;
     }
     const bios_start_counter = cpu.insn_counter;
@@ -586,11 +586,17 @@ pub fn run(init: std.process.Init) !u8 {
     while (runtime.snapshot_pending and !runtime.stopped) {
         runtime.snapshot_pending = false;
         const request = embed.takeSnapshotRequest() orelse break;
+        // The guest stopped here: sample the wall clock before pauseOthers()
+        // (which can take seconds), so a resumed guest lands on real time.
+        const frozen_real_ns: u64 = blk: {
+            const t = std.Io.Timestamp.now(io, .real).toNanoseconds();
+            break :blk if (t > 0) @intCast(t) else 0;
+        };
         if (machine_smp) |shared| {
             shared.beginHostWait(0);
             shared.pauseOthers();
         }
-        const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity)) 0 else |err| blk: {
+        const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity, frozen_real_ns)) 0 else |err| blk: {
             std.log.err("tinyarm: live snapshot to {s} failed: {t}", .{ request.path(), err });
             break :blk -1;
         };
@@ -733,8 +739,8 @@ pub fn run(init: std.process.Init) !u8 {
 
 /// Saves a running machine and flushes the file, so it survives the host
 /// process being killed right after.
-fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
-    const stats = try snapshot.save(allocator, io, path, machine, identity);
+fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64, frozen_real_ns: u64) !void {
+    const stats = try snapshot.save(allocator, io, path, machine, identity, frozen_real_ns);
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     var file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
     defer file.close(io);

@@ -166,10 +166,12 @@ pub const SaveStats = struct {
 
 /// Writes the machine to `path`. The header goes in last, so a file cut short
 /// by a crash is rejected on open.
-pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !SaveStats {
+pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64, captured_real_unix_ns: u64) !SaveStats {
     var stats: SaveStats = .{};
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    const real_now_ns: u64 = blk: {
+    // The machine was frozen a moment before this (the caller samples the
+    // wall clock at the freeze); 0 means "sample it here".
+    const real_now_ns: u64 = if (captured_real_unix_ns != 0) captured_real_unix_ns else blk: {
         const t = std.Io.Timestamp.now(io, .real).toNanoseconds();
         break :blk if (t > 0) @intCast(t) else 0;
     };
