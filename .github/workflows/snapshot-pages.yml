@@ -20,12 +20,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/zig"
           curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/zig"
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      # Like upstream ci.yml, use LLVM for threaded interpreter tail calls on x86.
       - name: Unit tests including sparse restore and omitted-page detection
-        run: zig build test
+        run: zig build test -Dtest-optimize=safe 2>&1 | tee zig-test.log
+        shell: bash
       - name: Build verifier (small guests only)
-        run: zig build web -Dwasm-jit=true -Dsnapshot-verify=true --prefix out/verify
+        shell: bash
+        run: zig build web -Dwasm-jit=true -Dsnapshot-verify=true --prefix out/verify 2>&1 | tee zig-verify.log
       - name: Build candidate
-        run: zig build web -Dwasm-jit=true -Dsnapshot-pages=true --prefix out/tracked
+        shell: bash
+        run: zig build web -Dwasm-jit=true -Dsnapshot-pages=true --prefix out/tracked 2>&1 | tee zig-tracked.log
+      - name: Annotate Zig diagnostics
+        if: failure()
+        run: |
+          grep -Eh 'error:|FAIL|failed test' zig-*.log | head -8 | cut -c1-350 | while IFS= read -r line; do echo "::error::$line"; done || true
       - name: Check outputs
         run: |
           set -eu
