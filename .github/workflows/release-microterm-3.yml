@@ -1,0 +1,32 @@
+name: Publish verified tracked TinyArm for Microterm 3
+on:
+  push:
+    branches: [release-microterm-3-af94129]
+    paths: [.github/workflows/release-microterm-3.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'thomfang/tinyarm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: thomfang/tinyarm
+      SOURCE_SHA: af94129bddb6b7de061b1c6a04652c6a920c4620
+    steps:
+      - name: Verify exact tested artifact and publish once
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="tracked-$SOURCE_SHA"
+          test "$(gh api repos/$GH_REPO/actions/runs/51908574376 --jq '.head_sha + ":" + .conclusion')" = "$SOURCE_SHA:success"
+          test "$(gh api repos/$GH_REPO/git/matching-refs/tags/$tag --jq 'length')" = 0
+          gh api repos/$GH_REPO/actions/artifacts/17896284940/zip > pair.zip
+          echo '920322c9790b114c2b0abd5619156c99f34f9f5eb4f65b6e8c8afbf3d46d12f7  pair.zip' | sha256sum -c -
+          unzip -p pair.zip tracked/web/tinyarm.wasm > tinyarm.wasm
+          unzip -p pair.zip tracked/web/tinyarm-jit.js > tinyarm-jit.js
+          echo '7aefe200fd096e95d081fa3103ea74332fb61fb5dcb5e604aea6dc27d6dfbc19  tinyarm.wasm' | sha256sum -c -
+          echo '2b16d15405cbbf9035e1830e53e7517d331b58be02c4f0e4c216ea2b752fd3b2  tinyarm-jit.js' | sha256sum -c -
+          gh release create "$tag" --target "$SOURCE_SHA" --latest=false --title 'TinyArm tracked snapshots for Microterm 3.0.0' --notes 'Guest clock rebasing and tracked-page sparse snapshots. Verified pair from run 51908574376, built with -Dwasm-jit=true -Dsnapshot-pages=true.' tinyarm.wasm tinyarm-jit.js
