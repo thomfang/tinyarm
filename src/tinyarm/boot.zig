@@ -103,6 +103,7 @@ pub const Layout = struct {
 
 const is_wasm = @import("builtin").target.cpu.arch.isWasm();
 const wasm_allocator = @import("wasm_allocator.zig");
+const snap_pages = @import("snapshot_pages.zig");
 const guest_ram_allocator = if (is_wasm) wasm_allocator.allocator else std.heap.page_allocator;
 
 /// Zeroed guest RAM. It comes straight from the OS (anonymous mmap) or from
@@ -137,6 +138,8 @@ pub fn releaseRetiredRam() void {
 
 pub const LoadedImage = struct {
     ram: []u8,
+    // Owned here, borrowed by MachineMemory. Not part of the saved Layout.
+    candidates: snap_pages.Map = .{},
     /// Aligned like `ram`: the engines run a guest's 16-byte atomic as one of the host's, which
     /// faults unless the host address is aligned too.
     low_ram: []align(16) u8,
@@ -152,6 +155,7 @@ pub const LoadedImage = struct {
 
     pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
         if (comptime is_wasm) guest_ram_allocator.free(self.ram) else retireRam(self.ram);
+        self.candidates.deinit(allocator);
         allocator.free(self.low_ram);
     }
 };
@@ -199,8 +203,17 @@ pub fn loadRawImages(
     if (fdt_start + fdt_bytes.len > ram.len) return error.FdtTooLarge;
     @memcpy(ram[fdt_start .. fdt_start + fdt_bytes.len], fdt_bytes);
 
+    var candidates: snap_pages.Map = .{};
+    if (comptime snap_pages.enabled) {
+        candidates = try snap_pages.Map.init(allocator, ram.len);
+        candidates.mark(kernel_start, kernel.len);
+        if (initrd.len != 0) candidates.mark(@intCast(layout.initrd_offset), initrd.len);
+        candidates.mark(fdt_start, fdt_bytes.len);
+    }
+
     return .{
         .ram = ram,
+        .candidates = candidates,
         .low_ram = low_ram,
         .layout = layout,
     };

@@ -10,7 +10,8 @@ pub const Access = enum {
     execute,
 };
 
-const page_size: usize = 4096;
+const pages = @import("snapshot_pages.zig");
+const page_size: usize = pages.page_size;
 const page_mask: u64 = page_size - 1;
 
 pub const MachineMemory = struct {
@@ -18,6 +19,7 @@ pub const MachineMemory = struct {
     ram: []u8,
     devices: ?*devices.DeviceBus = null,
     profile: ?*profile.Counters = null,
+    candidates: if (pages.enabled) pages.Map else void = if (pages.enabled) .{} else {},
 
     pub fn readInt(self: *MachineMemory, comptime T: type, addr: u64, access: Access) !T {
         if (self.slice(addr, @sizeOf(T), access)) |bytes| {
@@ -54,14 +56,18 @@ pub const MachineMemory = struct {
         const page_addr = addr & ~page_mask;
         if (page_addr < self.low_ram.len) {
             const start: usize = @intCast(page_addr);
-            if (start + page_size <= self.low_ram.len) return self.low_ram[start..].ptr;
+            if (page_size <= self.low_ram.len - start) return self.low_ram[start..].ptr;
             return null;
         }
         if (page_addr >= boot.ram_base_addr) {
             const offset64 = page_addr - boot.ram_base_addr;
             if (offset64 <= std.math.maxInt(usize)) {
                 const start: usize = @intCast(offset64);
-                if (start + page_size <= self.ram.len) return self.ram[start..].ptr;
+                if (start <= self.ram.len and page_size <= self.ram.len - start) {
+                    // Covers all subsequent TLB/JIT hits on this mutable mapping.
+                    if (comptime pages.enabled) self.candidates.mark(start, page_size);
+                    return self.ram[start..].ptr;
+                }
             }
         }
         return null;
@@ -107,7 +113,7 @@ pub const MachineMemory = struct {
     pub fn slice(self: *MachineMemory, addr: u64, len: usize, access: Access) ![]u8 {
         if (addr < self.low_ram.len) {
             const start: usize = @intCast(addr);
-            if (start + len <= self.low_ram.len) {
+            if (len <= self.low_ram.len - start) {
                 self.countMemory(.low, access);
                 return self.low_ram[start .. start + len];
             }
@@ -117,8 +123,9 @@ pub const MachineMemory = struct {
             const offset64 = addr - boot.ram_base_addr;
             if (offset64 <= std.math.maxInt(usize)) {
                 const start: usize = @intCast(offset64);
-                if (start + len <= self.ram.len) {
+                if (start <= self.ram.len and len <= self.ram.len - start) {
                     self.countMemory(.ram, access);
+                    if (comptime pages.enabled) self.candidates.mark(start, len);
                     return self.ram[start .. start + len];
                 }
             }
@@ -130,7 +137,7 @@ pub const MachineMemory = struct {
     inline fn fastSlice(self: *MachineMemory, addr: u64, len: usize, access: Access) ?[]u8 {
         if (addr < self.low_ram.len) {
             const start: usize = @intCast(addr);
-            if (start + len <= self.low_ram.len) {
+            if (len <= self.low_ram.len - start) {
                 self.countMemory(.low, access);
                 return self.low_ram[start .. start + len];
             }
@@ -140,8 +147,9 @@ pub const MachineMemory = struct {
             const offset64 = addr - boot.ram_base_addr;
             if (offset64 <= std.math.maxInt(usize)) {
                 const start: usize = @intCast(offset64);
-                if (start + len <= self.ram.len) {
+                if (start <= self.ram.len and len <= self.ram.len - start) {
                     self.countMemory(.ram, access);
+                    if (comptime pages.enabled) self.candidates.mark(start, len);
                     return self.ram[start .. start + len];
                 }
             }

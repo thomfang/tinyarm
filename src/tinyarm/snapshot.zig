@@ -41,7 +41,8 @@ const header_size = 4096;
 /// RAM offset alignment: a multiple of every host page size, so it can be mapped.
 const ram_alignment = 64 * 1024;
 /// Page granularity for packed sparse RAM runs (matches Linux guest 4 KiB pages).
-const sparse_page_size = 4096;
+const snap_pages = @import("snapshot_pages.zig");
+const sparse_page_size = snap_pages.page_size;
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 pub const supported = true;
@@ -158,6 +159,7 @@ pub const SaveStats = struct {
     ram_bytes: u64 = 0,
     /// RAM pages read (resident, or every page of RAM mapped from a snapshot).
     pages_read: u64 = 0,
+    page_bytes: u64 = 0,
     bytes_written: u64 = 0,
     writes: u64 = 0,
     state_ns: u64 = 0,
@@ -167,7 +169,7 @@ pub const SaveStats = struct {
 /// Writes the machine to `path`. The header goes in last, so a file cut short
 /// by a crash is rejected on open.
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64, captured_real_unix_ns: u64) !SaveStats {
-    var stats: SaveStats = .{};
+    var stats: SaveStats = .{ .page_bytes = std.heap.pageSize() };
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     // The machine was frozen a moment before this (the caller samples the
     // wall clock at the freeze); 0 means "sample it here".
@@ -218,7 +220,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         const zero: [@sizeOf(Header)]u8 = @splat(0);
         try fresh.writePositionalAll(io, &zero, 0);
         try fresh.writePositionalAll(io, state, header_size);
-        try writeRamSparse(io, fresh, ram, ram_offset, &stats);
+        try writeRamSparse(io, fresh, ram, ram_offset, &stats, machine.image.candidates, snap_pages.verify);
         try writeHeader(io, fresh, sparse_magic, pack_identity, ram.len, ram_offset, state.len, real_now_ns);
         stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
         return stats;
@@ -251,14 +253,24 @@ fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: 
     try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
 }
 
-fn writeRamSparse(io: std.Io, file: std.Io.File, ram: []const u8, ram_offset: u64, stats: *SaveStats) !void {
+fn writeRamSparse(io: std.Io, file: std.Io.File, ram: []const u8, ram_offset: u64, stats: *SaveStats, candidates: snap_pages.Map, verify: bool) !void {
+    if (candidates.len != 0 and candidates.len != ram.len) return error.SnapshotPageMapMismatch;
+    // A verifier deliberately reads every skipped page; never run it on a large VM.
+    if (verify and ram.len > 512 * 1024 * 1024) return error.SnapshotVerificationTooLarge;
     var file_pos: u64 = ram_offset;
     var run_start: ?usize = null;
     var at: usize = 0;
-    stats.pages_read = ram.len / std.heap.pageSize();
+    stats.page_bytes = sparse_page_size;
     while (at < ram.len) : (at += sparse_page_size) {
         const end = @min(at + sparse_page_size, ram.len);
-        const keep = !isZero(@alignCast(ram[at..end]));
+        const inspect = candidates.candidate(at);
+        var keep = false;
+        if (inspect or verify) {
+            stats.pages_read += 1;
+            keep = !isZero(@alignCast(ram[at..end]));
+            if (keep and !inspect) return error.SnapshotMissedPage;
+        }
+        // An unmarked page is a hole, not a `continue`: it must close any run.
         if (keep) {
             if (run_start == null) run_start = at;
         } else if (run_start) |start| {
@@ -286,7 +298,7 @@ fn writeSparseRun(io: std.Io, file: std.Io.File, file_pos: u64, ram_off: usize, 
     return file_pos + hdr.len + bytes.len;
 }
 
-fn readRamSparse(io: std.Io, file: std.Io.File, ram_offset: u64, ram: []u8) !void {
+fn readRamSparse(io: std.Io, file: std.Io.File, ram_offset: u64, ram: []u8, candidates: snap_pages.Map) !void {
     const file_len = try file.length(io);
     var file_pos: u64 = ram_offset;
     while (true) {
@@ -301,6 +313,7 @@ fn readRamSparse(io: std.Io, file: std.Io.File, ram_offset: u64, ram: []u8) !voi
         if (file_pos + run_len > file_len) return error.SnapshotTruncated;
         const dst = ram[@intCast(run_off)..][0..@intCast(run_len)];
         if (try file.readPositionalAll(io, dst, file_pos) != dst.len) return error.SnapshotTruncated;
+        candidates.mark(@intCast(run_off), dst.len);
         file_pos += run_len;
     }
 }
@@ -501,9 +514,13 @@ pub const Snapshot = struct {
         if (self.is_sparse) {
             const ram = try boot.allocGuestRam(ram_len);
             errdefer boot.freeGuestRam(ram);
-            try readRamSparse(io, self.file, self.header.ram_offset, ram);
+            // low_ram is empty for virt, whose loader/host may mutate RAM directly.
+            const candidates: snap_pages.Map = if (snap_pages.enabled and low_ram.len != 0) try snap_pages.Map.init(allocator, ram_len) else .{};
+            errdefer candidates.deinit(allocator);
+            try readRamSparse(io, self.file, self.header.ram_offset, ram, candidates);
             return .{
                 .ram = ram,
+                .candidates = candidates,
                 .low_ram = low_ram,
                 .layout = layout,
                 .ram_mapped = false,
@@ -600,13 +617,41 @@ test "packed sparse RAM roundtrip preserves non-zero runs and holes" {
     src[96 * 1024 + 17] = 0x42;
 
     var stats: SaveStats = .{};
-    try writeRamSparse(io, file, src, ram_alignment, &stats);
+    try writeRamSparse(io, file, src, ram_alignment, &stats, .{}, false);
     try std.testing.expectEqual(@as(u64, 4), stats.writes); // 2 runs * (hdr + data)
     try std.testing.expectEqual(@as(u64, 2 * 16 + 8192 + 4096), stats.bytes_written);
 
     const dst = try allocator.alignedAlloc(u8, .@"8", ram_len);
     defer allocator.free(dst);
     @memset(dst, 0);
-    try readRamSparse(io, file, ram_alignment, dst);
+    const restored = try snap_pages.Map.init(allocator, ram_len);
+    defer restored.deinit(allocator);
+    try readRamSparse(io, file, ram_alignment, dst, restored);
     try std.testing.expectEqualSlices(u8, src, dst);
+
+    // Save the restored image again without rewriting its pages. Holes must
+    // still split the two runs, and only three pages should be inspected.
+    var filtered: SaveStats = .{};
+    try writeRamSparse(io, file, dst, ram_alignment, &filtered, restored, false);
+    try std.testing.expectEqual(@as(u64, 3), filtered.pages_read);
+    try std.testing.expectEqual(stats.bytes_written, filtered.bytes_written);
+    try std.testing.expectEqual(stats.writes, filtered.writes);
+    @memset(dst, 0);
+    try readRamSparse(io, file, ram_alignment, dst, .{});
+    try std.testing.expectEqualSlices(u8, src, dst);
+
+    // A formerly nonzero page can become zero. Another page appears at EOF.
+    @memset(dst[4096..8192], 0);
+    dst[ram_len - 1] = 1;
+    var bad: SaveStats = .{};
+    try std.testing.expectError(error.SnapshotMissedPage, writeRamSparse(io, file, dst, ram_alignment, &bad, restored, true));
+    restored.mark(ram_len - 1, 1);
+    var verified: SaveStats = .{};
+    try writeRamSparse(io, file, dst, ram_alignment, &verified, restored, true);
+    var next: SaveStats = .{};
+    try writeRamSparse(io, file, dst, ram_alignment, &next, restored, false);
+    try std.testing.expectEqual(@as(u64, 4), next.pages_read);
+    @memset(src, 0);
+    try readRamSparse(io, file, ram_alignment, src, .{});
+    try std.testing.expectEqualSlices(u8, dst, src);
 }

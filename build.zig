@@ -57,6 +57,8 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "fast_stats_enabled", fast_stats_enabled);
     cpu_profile_options.addOption(bool, "native_jit_enabled", native_jit_enabled);
     cpu_profile_options.addOption(bool, "wasm_jit_enabled", false);
+    cpu_profile_options.addOption(bool, "snapshot_pages", false);
+    cpu_profile_options.addOption(bool, "snapshot_verify", false);
 
     const web_cpu_profile_options = b.addOptions();
     web_cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
@@ -82,6 +84,10 @@ pub fn build(b: *std.Build) void {
     web_cpu_profile_options.addOption(bool, "fast_stats_enabled", false);
     web_cpu_profile_options.addOption(bool, "native_jit_enabled", false);
     web_cpu_profile_options.addOption(bool, "wasm_jit_enabled", wasm_jit_opt);
+    const verify_pages = b.option(bool, "snapshot-verify", "Check skipped pages on small Wasm test VMs (<=512 MiB)") orelse false;
+    const track_pages = b.option(bool, "snapshot-pages", "Track possibly modified web guest pages for sparse snapshots") orelse false;
+    web_cpu_profile_options.addOption(bool, "snapshot_pages", track_pages or verify_pages);
+    web_cpu_profile_options.addOption(bool, "snapshot_verify", verify_pages);
     const embedded_pack_module = createEmbeddedPackModule(b);
     const aot_blocks_path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)");
     const aot_blocks_module = if (aot_blocks_path) |path|

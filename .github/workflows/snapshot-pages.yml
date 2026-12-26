@@ -1,0 +1,43 @@
+name: snapshot-pages-check
+on:
+  push:
+    branches: [snapshot-pages-ci]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZIG_VERSION: 0.17.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zig"
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Unit tests including sparse restore and omitted-page detection
+        run: zig build test
+      - name: Build verifier (small guests only)
+        run: zig build web -Dwasm-jit=true -Dsnapshot-verify=true --prefix out/verify
+      - name: Build candidate
+        run: zig build web -Dwasm-jit=true -Dsnapshot-pages=true --prefix out/tracked
+      - name: Check outputs
+        run: |
+          set -eu
+          sha256sum out/*/web/tinyarm.wasm out/*/web/tinyarm-jit.js
+          test -s out/verify/web/tinyarm.wasm
+          test -s out/tracked/web/tinyarm.wasm
+          if cmp -s out/verify/web/tinyarm.wasm out/tracked/web/tinyarm.wasm; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-pages-${{ github.sha }}
+          path: |
+            out/*/web/tinyarm.wasm
+            out/*/web/tinyarm-jit.js
+          retention-days: 5
+          if-no-files-found: error

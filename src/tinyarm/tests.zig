@@ -7,6 +7,8 @@ test {
     _ = @import("embed.zig");
     _ = @import("fdt.zig");
     _ = @import("memory.zig");
+    _ = @import("snapshot_pages.zig");
+    _ = @import("snapshot.zig");
     _ = @import("profile.zig");
     _ = @import("aarch64_cpu.zig");
     _ = @import("aarch64_fp.zig");

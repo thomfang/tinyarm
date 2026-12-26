@@ -150,6 +150,7 @@ const SnapshotState = struct {
         state.mem = .{
             .low_ram = state.image.low_ram,
             .ram = state.image.ram,
+            .candidates = if (@import("snapshot_pages.zig").enabled) state.image.candidates else {},
             .devices = &state.device_bus,
         };
         state.cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, state.image.layout.kernel_addr, state.image.layout.fdt_addr);
@@ -464,6 +465,7 @@ pub fn run(init: std.process.Init) !u8 {
     var mem = memory.MachineMemory{
         .low_ram = image.low_ram,
         .ram = image.ram,
+        .candidates = if (@import("snapshot_pages.zig").enabled) image.candidates else {},
         .devices = &device_bus,
         .profile = if (profile_enabled) &profile_counters else null,
     };
@@ -750,7 +752,7 @@ fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     std.debug.print("tinyarm: snapshot saved: {d} MB written in {d} writes, {d} of {d} MB RAM read; state {d} ms, RAM {d} ms, sync {d} ms\n", .{
         stats.bytes_written >> 20,
         stats.writes,
-        (stats.pages_read * std.heap.pageSize()) >> 20,
+        (stats.pages_read * stats.page_bytes) >> 20,
         stats.ram_bytes >> 20,
         stats.state_ns / std.time.ns_per_ms,
         stats.ram_ns / std.time.ns_per_ms,
