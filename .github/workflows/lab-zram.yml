@@ -1,0 +1,37 @@
+name: Linux arm64 zram lab
+on:
+  push:
+    branches: [lab-zram-74-4366]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'thomfang/tinyarm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cross tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross libelf-dev libssl-dev bc flex bison gperf xz-utils
+      - name: Build static lab tool
+        run: |
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -static -s lab-zram/test.c -o ztest
+          file ztest
+      - name: Verify source and build Linux 7.4
+        run: |
+          python3 lab-zram/build.py --build "$RUNNER_TEMP/kernel"
+          mkdir results
+          cp "$RUNNER_TEMP/kernel/"{bzImage,effective.config} ztest results/
+          cd results
+          aarch64-linux-gnu-gcc --version > toolchain.txt
+          sha256sum bzImage effective.config ztest toolchain.txt | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-zram-${{ github.sha }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 3
