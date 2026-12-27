@@ -1,117 +1,63 @@
-<h1 align="center">TinyARM</h1>
+# TinyARM for Scripting
 
-<p align="center">
-  <b>An AArch64 emulator built to be the fastest and the most correct.</b><br>
-  Lightweight, embeddable, written in Zig.
-</p>
+[简体中文](README.zh-CN.md) · [Engine release](https://github.com/thomfang/tinyarm/releases/tag/tracked-af94129bddb6b7de061b1c6a04652c6a920c4620) · [Developer guide](docs/DEVELOPMENT.md) · [Report an engine issue](https://github.com/thomfang/tinyarm/issues)
 
-<p align="center">
-  <a href="https://microterm.dev/"><b>Try it in your browser</b></a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#embed-it">Embed it</a> ·
-  <a href="docs/GUIDE.md">Guide</a> ·
-  <a href="https://trylle.com/xlab/tinyarm/releases">Releases</a>
-</p>
+TinyARM is an AArch64 emulator written in Zig. This repository independently maintains the WebAssembly engine used by [Microterm in Scripting](https://github.com/ScriptingApp/scripts/tree/main/Microterm%20in%20Scripting) to run ARM64 Linux on iPhone and iPad. It builds on [TinyARM by xlab](https://trylle.com/xlab/tinyarm).
 
-<p align="center">
-  Made by <a href="https://x.com/its_xlab">@its_xlab</a>
-</p>
+**Want a Linux terminal?** [Download the Microterm script](https://github.com/ScriptingApp/scripts/releases/latest/download/microterm-in-scripting.scripting) and import it into Scripting. You do not need Zig or a local build.
 
-TinyARM boots unmodified ARM64 Linux on macOS, Linux, iOS and in the browser.
+**Working on the engine?** Use `master` for the stable engine and `develop` for integration. To reproduce a particular Microterm build, check out its exact tag as shown below.
 
-- **Fast.** JIT compilers for ARM64, x86-64 and WebAssembly, and up to 64 cores.
-- **Correct.** Fuzzed against AWS Graviton4 with no unexpected differences.
-- **Lightweight.** A 5.6 MB binary, or 0.5 MB of gzipped WebAssembly. No
-  third-party Zig packages.
-- **Quick to start.** Boots Linux, runs a command and exits in 0.47 s on an M1
-  Max, or 0.30 s from a snapshot.
-- **Embeddable.** One static library, one C header.
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Engine CI](https://github.com/thomfang/tinyarm/actions/workflows/wasm.yml)
 
-## Fast
+## Which code runs on the device?
 
-<p align="center">
-  <img src="docs/assets/geekbench-unkernel.svg" width="820" alt="Geekbench 6 in the browser, higher is better. Single-core: TinyARM 257, unkernel 160. Multi-core with 8 cores: TinyARM 1,097, unkernel 638.">
-</p>
+| Component | Source | Responsibility |
+| --- | --- | --- |
+| Emulator | [Pinned engine source](https://github.com/thomfang/tinyarm/tree/af94129bddb6b7de061b1c6a04652c6a920c4620) | CPU and device emulation, WebAssembly JIT, guest memory and snapshot encoding |
+| Host | [Microterm in Scripting](https://github.com/ScriptingApp/scripts/tree/main/Microterm%20in%20Scripting) | Terminal UI, WebKit integration, disk backends, networking, snapshot policy and Agent commands |
+| Guest | Debian or Alpine image pack | Linux kernel, root filesystem and user tools |
 
-In the browser, TinyARM beats [unkernel](https://github.com/pithings/unkernel)
-and its [kwemu](https://github.com/pithings/unkernel/tree/main/src/emu) CPU
-emulator in all 16 Geekbench 6 workloads, on one core and on eight. See the
-results for [TinyARM](https://browser.geekbench.com/v6/cpu/19624954) and
-[unkernel](https://browser.geekbench.com/v6/cpu/19625031), and the
-[full table](https://trylle.com/xlab/tinyarm/releases/tag/v1.6.0).
+Microterm **4.2.1** pins `tinyarm.wasm` and `tinyarm-jit.js` from the **same release**. The [host lock](https://github.com/ScriptingApp/scripts/blob/5eaebe2db93e1c48b1046f100a47c5c85e86d82e/Microterm%20in%20Scripting/bootstrap.ts) specifies both SHA-256 digests. For a different host version, check its own lock rather than using `latest` or mixing files from two builds.
 
-## Correct
+## What changed in the pinned engine?
 
-<p align="center">
-  <img src="docs/assets/graviton4.svg" width="820" alt="Tests generated from Arm's A64 specification run on an AWS Graviton4 CPU and on TinyARM. Result: 0 unexpected differences across 6.8 million instructions and 500,000 instruction streams.">
-</p>
+- **Guest time after resume.** The engine records wall time when it freezes the VM. On restore, it advances the emulated clock by the positive elapsed interval so the guest can account for time spent suspended.
+- **Sparse WebAssembly snapshots.** The engine tracks 4 KiB guest RAM pages that may have changed. The snapshot writer can skip pages known to remain zero. Each `TASNAP02` memory image is self-contained; restoring one does not require a chain of earlier snapshots.
 
-We fuzz TinyARM against AWS Graviton CPUs, using the method of the
-[Examiner paper](https://arxiv.org/abs/2105.14273) (ASPLOS 2022). Random
-instructions mostly miss the interesting cases, so the tests are generated from
-Arm's own machine-readable specification. TinyARM passes on ARM64, on x86-64 and
-in the browser, with and without the JIT.
+[Compare the baseline and pinned source](https://github.com/thomfang/tinyarm/compare/22235f51d3550a929f9d4e92bef73e406b6fdb77...af94129bddb6b7de061b1c6a04652c6a920c4620) · [Snapshot implementation](https://github.com/thomfang/tinyarm/blob/af94129bddb6b7de061b1c6a04652c6a920c4620/src/tinyarm/snapshot.zig) · [Page tracking](https://github.com/thomfang/tinyarm/blob/af94129bddb6b7de061b1c6a04652c6a920c4620/src/tinyarm/snapshot_pages.zig)
 
-Expected differences are behavior Arm leaves open, CPU features TinyARM does not
-offer, and the floating-point exception flags (`FPSR`), which it does not model.
-See the [full results](https://trylle.com/xlab/tinyarm/releases/tag/v1.7.1) and
-[how the fuzzer works](docs/isa-diff/README.md).
+A memory snapshot is **not a disk backup**. Restoration still depends on a compatible engine, guest configuration, disk state and workspace. The [zRAM lab](https://github.com/thomfang/tinyarm/tree/lab-zram-74-4366/lab-zram) tests a separate Linux kernel; it is not part of this engine release.
 
-## Quick start
+## Build the WebAssembly engine
 
-You need [Zig 0.17.0](https://ziglang.org/download/), and Docker to build the
-guest image.
+Use [Zig 0.17.0](https://ziglang.org/download/) with the tagged source. These commands create a separate checkout and use the build options from the [engine workflow](https://github.com/thomfang/tinyarm/blob/af94129bddb6b7de061b1c6a04652c6a920c4620/.github/workflows/snapshot-pages.yml).
 
 ```sh
-make                          # builds zig-out/bin/tinyarm
-make microterm-pack-aarch64   # Alpine with a Linux 7.4 kernel
-
-zig-out/bin/tinyarm -config zig-out/layers/aarch64/pack/config \
-  -entrypoint /bin/uname -- -a
+git clone --depth 1 --branch tracked-af94129bddb6b7de061b1c6a04652c6a920c4620 \
+  https://github.com/thomfang/tinyarm.git tinyarm-tracked
+cd tinyarm-tracked
+zig build test -Dtest-optimize=safe
+zig build web -Dwasm-jit=true -Dsnapshot-pages=true --prefix out/tracked
 ```
 
-Add `-smp 4` for four cores, or run `make web-serve` for the browser version. The
-[guide](docs/GUIDE.md) covers configuration, shared folders, terminals, snapshots
-and WASI.
-
-## Embed it
-
-`zig build lib` writes `libtinyarm.a` and `tinyarm.h` to `zig-out`. This is a
-complete program that boots Linux:
-
-```c
-#include <stdio.h>
-#include "tinyarm.h"
-
-static void on_output(void *ctx, int channel, const uint8_t *data, size_t len) {
-    fwrite(data, 1, len, stdout);
-}
-
-int main(void) {
-    const char *argv[] = {"tinyarm", "-config",
-                          "zig-out/layers/aarch64/pack/config",
-                          "-entrypoint", "/bin/uname", "--", "-a", NULL};
-    tinyarm_set_console_output(on_output, NULL);
-    return tinyarm_main(7, argv, NULL);
-}
-```
+The engine pair is in `out/tracked/web/`. For a diagnostic build that checks skipped pages on small guests (up to 512 MiB), use a separate output directory:
 
 ```sh
-cc vm.c -Izig-out/include zig-out/lib/libtinyarm.a -o vm
+zig build web -Dwasm-jit=true -Dsnapshot-verify=true --prefix out/verify
 ```
 
-For iOS, add `-Dtarget=aarch64-ios`. TinyARM also runs seL4 and bare-metal guests
-on a QEMU-compatible [`virt` machine](docs/VIRT.md).
+The verification build is for testing. Do not substitute it for either file in the published pair. See the [CI run for this revision](https://github.com/thomfang/tinyarm/actions/runs/51908574376).
 
-## Background
+## Explore and contribute
 
-Development started in April 2026 and has sped up a lot lately, thanks to
-Google's Gemini 4 Neon. Thanks also to two projects that set a great example:
-[unkernel](https://github.com/pithings/unkernel) and
-[Swipterm](https://github.com/swipt-automation/Swipterm).
+- [Run Linux, use shared folders and take snapshots](docs/GUIDE.md) · [Embed the C API](docs/GUIDE.md#embedding) · [Virtual hardware](docs/VIRT.md)
+- [Build and test](docs/DEVELOPMENT.md) · [Performance notes](docs/PERFORMANCE.md) · [Instruction testing](docs/isa-diff/README.md)
+- For engine bugs, [open an issue here](https://github.com/thomfang/tinyarm/issues/new) with the engine tag, host OS, guest image, RAM setting, cold boot or restore, and a minimal reproducer. Remove credentials and personal data. Do not attach a live memory snapshot or a disk image.
+- For ScriptSession, installation or terminal UI problems, start with the [host project](https://github.com/ScriptingApp/scripts/tree/main/Microterm%20in%20Scripting). When proposing engine changes, identify the base revision and include the tests you ran.
 
-To build, test and benchmark TinyARM, see [DEVELOPMENT.md](docs/DEVELOPMENT.md).
+## Origin and license
 
-## License
+Original TinyARM by [@its_xlab](https://x.com/its_xlab) and contributors. This independently maintained distribution is not an official upstream release. The [original README](https://github.com/thomfang/tinyarm/blob/22235f51d3550a929f9d4e92bef73e406b6fdb77/README.md) preserves the upstream examples, acknowledgments and benchmark context. Those results are not measurements of the Scripting host.
 
-Apache License 2.0. See [LICENSE](LICENSE).
+TinyARM is licensed under the [Apache License 2.0](LICENSE). Guest kernels, distributions and bundled third-party components retain their own licenses.

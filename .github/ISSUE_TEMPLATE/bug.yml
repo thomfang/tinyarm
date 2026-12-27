@@ -1,0 +1,26 @@
+name: Engine bug
+description: Report a reproducible emulator or snapshot problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Do not include secrets, disk images or snapshots. For vulnerabilities see [SECURITY.md](https://github.com/thomfang/tinyarm/blob/master/SECURITY.md).
+  - type: textarea
+    id: environment
+    attributes:
+      label: Engine and environment
+      description: Include tag or commit, host OS and version, guest image, RAM, and cold boot or restore.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal reproduction
+      description: Use disposable data. Include expected and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs
+      render: text
